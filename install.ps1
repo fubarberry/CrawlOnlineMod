@@ -136,9 +136,10 @@ if ($Uninstall) {
 $CommitSha = $null
 try {
     $apiUrl = "https://api.github.com/repos/$Repo/commits/$Branch"
-    $resp = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "CrawlOnlineInstaller"; "Accept" = "application/vnd.github.v3+json" } -ErrorAction Stop
-    if ($resp -and $resp.sha) {
-        $CommitSha = [string]$resp.sha
+    $resp = Invoke-WebRequest -Uri $apiUrl -UseBasicParsing -Headers @{ "User-Agent" = "CrawlOnlineInstaller"; "Accept" = "application/vnd.github.sha" } -ErrorAction Stop
+    $candidateSha = ([string]$resp.Content).Trim()
+    if ($candidateSha -match '^[0-9a-f]{40}$') {
+        $CommitSha = $candidateSha
     }
 } catch {
     $CommitSha = $null

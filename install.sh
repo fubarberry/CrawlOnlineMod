@@ -217,8 +217,10 @@ download_file() {
 # Resolve latest commit SHA via GitHub API to bypass raw CDN cache staleness
 API_URL="https://api.github.com/repos/${REPO}/commits/${BRANCH}"
 COMMIT_SHA=""
-if API_JSON="$(curl -fsSL -H "User-Agent: CrawlOnlineInstaller" -H "Accept: application/vnd.github.v3+json" "${API_URL}" 2>/dev/null)"; then
-    COMMIT_SHA="$(printf '%s\n' "${API_JSON}" | sed -nE 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"([0-9a-f]{40})".*/\1/p' | head -n 1)"
+if API_SHA="$(curl -fsSL -H "User-Agent: CrawlOnlineInstaller" -H "Accept: application/vnd.github.sha" "${API_URL}" 2>/dev/null | tr -d '[:space:]')"; then
+    if [[ "${API_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+        COMMIT_SHA="${API_SHA}"
+    fi
 fi
 
 if [[ -n "${COMMIT_SHA}" ]]; then
