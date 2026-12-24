@@ -4,15 +4,20 @@ set -euo pipefail
 REPO="fubarberry/CrawlOnlineMod"
 BRANCH="${CRAWL_BRANCH:-main}"
 GAME_DIR="${CRAWL_GAME_DIR:-}"
+PLATFORM="${CRAWL_PLATFORM:-auto}"
 FORCE_BEPINEX=0
 UNINSTALL=0
 
 BEPINEX_VERSION="5.4.23.2"
 BEPINEX_LINUX_URL="https://github.com/BepInEx/BepInEx/releases/download/v${BEPINEX_VERSION}/BepInEx_linux_x64_${BEPINEX_VERSION}.zip"
+BEPINEX_WIN_URL="https://github.com/BepInEx/BepInEx/releases/download/v${BEPINEX_VERSION}/BepInEx_win_x86_${BEPINEX_VERSION}.zip"
 
 usage() {
     cat <<EOF
-Crawl Online Multiplayer Mod - Linux Installer / Updater
+Crawl Online Multiplayer Mod - Linux / Proton Installer / Updater
+
+Supports both Native Linux (Crawl.x86_64) and Windows / Proton (Crawl.exe)
+Steam builds (including Steam Deck), detecting which build is installed.
 
 Usage:
   ./install.sh [options] [game-dir]
@@ -20,11 +25,15 @@ Usage:
   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash -s -- --game-dir /path/to/Crawl
 
 Options:
-  --game-dir <path>   Path to your Crawl Steam installation directory
-  --branch <branch>   Git branch to install from (default: main)
-  --force-bepinex     Re-download and reinstall BepInEx ${BEPINEX_VERSION}
-  --uninstall         Remove the CrawlOnline plugin
-  -h, --help          Show this help message
+  --game-dir <path>           Path to your Crawl Steam installation directory
+  --platform <auto|linux|proton>
+                              Force build type (default: auto; 'windows' aliases 'proton')
+  --linux                     Shorthand for --platform linux
+  --proton                    Shorthand for --platform proton
+  --branch <branch>           Git branch to install from (default: main)
+  --force-bepinex             Re-download and reinstall BepInEx ${BEPINEX_VERSION}
+  --uninstall                 Remove the CrawlOnline plugin
+  -h, --help                  Show this help message
 EOF
 }
 
@@ -40,6 +49,26 @@ while [[ $# -gt 0 ]]; do
             ;;
         --game-dir=*)
             GAME_DIR="${1#--game-dir=}"
+            shift
+            ;;
+        --platform)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --platform requires one of: auto, linux, proton." >&2
+                exit 1
+            fi
+            PLATFORM="$2"
+            shift 2
+            ;;
+        --platform=*)
+            PLATFORM="${1#--platform=}"
+            shift
+            ;;
+        --linux)
+            PLATFORM="linux"
+            shift
+            ;;
+        --proton)
+            PLATFORM="proton"
             shift
             ;;
         --branch)
@@ -91,7 +120,7 @@ fi
 
 is_crawl_dir() {
     local d="$1"
-    [[ -n "${d}" && -d "${d}" && ( -f "${d}/Crawl.x86_64" || -f "${d}/Crawl.x86" ) ]]
+    [[ -n "${d}" && -d "${d}" && ( -f "${d}/Crawl.x86_64" || -f "${d}/Crawl.x86" || -f "${d}/Crawl.exe" ) ]]
 }
 
 detect_crawl_dir() {
@@ -133,7 +162,7 @@ detect_crawl_dir() {
 
 if [[ -n "${GAME_DIR}" ]]; then
     if ! is_crawl_dir "${GAME_DIR}"; then
-        echo "Error: '${GAME_DIR}' does not appear to be a valid Crawl installation (missing Crawl.x86_64 / Crawl.x86)." >&2
+        echo "Error: '${GAME_DIR}' does not appear to be a valid Crawl installation (missing Crawl.x86_64, Crawl.x86, or Crawl.exe)." >&2
         exit 1
     fi
     GAME_DIR="$(cd "${GAME_DIR}" && pwd -P)"
@@ -155,7 +184,7 @@ else
                 GAME_DIR="${HOME}/${GAME_DIR#\~/}"
             fi
             if ! is_crawl_dir "${GAME_DIR}"; then
-                echo "Error: '${GAME_DIR}' does not appear to be a valid Crawl installation (missing Crawl.x86_64 / Crawl.x86)." >&2
+                echo "Error: '${GAME_DIR}' does not appear to be a valid Crawl installation (missing Crawl.x86_64, Crawl.x86, or Crawl.exe)." >&2
                 exit 1
             fi
             GAME_DIR="$(cd "${GAME_DIR}" && pwd -P)"
@@ -175,10 +204,79 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
         echo "CrawlOnline plugin is not installed at ${PLUGIN_DIR}"
     fi
     echo "To completely remove BepInEx as well, delete:"
-    echo "  run_bepinex.sh, libdoorstop.so, .doorstop_version, libmonosgen-2.0.so, and BepInEx/"
+    echo "  Native Linux : run_bepinex.sh, libdoorstop.so, libmonosgen-2.0.so"
+    echo "  Proton/Win   : winhttp.dll, doorstop_config.ini"
+    echo "  Both         : .doorstop_version and BepInEx/"
     echo "and clear Crawl's Steam Launch Options."
     exit 0
 fi
+
+# Normalize and validate platform selection
+case "${PLATFORM}" in
+    auto|linux|proton)
+        ;;
+    windows)
+        PLATFORM="proton"
+        ;;
+    *)
+        echo "Error: Invalid --platform value '${PLATFORM}' (expected: auto, linux, or proton)." >&2
+        exit 1
+        ;;
+esac
+
+HAS_LINUX=0
+HAS_WIN=0
+if [[ -f "${GAME_DIR}/Crawl.x86_64" || -f "${GAME_DIR}/Crawl.x86" ]]; then
+    HAS_LINUX=1
+fi
+if [[ -f "${GAME_DIR}/Crawl.exe" ]]; then
+    HAS_WIN=1
+fi
+
+if [[ "${PLATFORM}" == "linux" ]]; then
+    BUILD_TYPE="linux"
+    if [[ "${HAS_LINUX}" -eq 0 ]]; then
+        echo "Warning: Native Linux executable (Crawl.x86_64 / Crawl.x86) not found in ${GAME_DIR}; proceeding anyway."
+    fi
+elif [[ "${PLATFORM}" == "proton" ]]; then
+    BUILD_TYPE="proton"
+    if [[ "${HAS_WIN}" -eq 0 ]]; then
+        echo "Warning: Windows executable (Crawl.exe) not found in ${GAME_DIR}; proceeding anyway."
+    fi
+else
+    if [[ "${HAS_WIN}" -eq 1 && "${HAS_LINUX}" -eq 0 ]]; then
+        BUILD_TYPE="proton"
+    elif [[ "${HAS_LINUX}" -eq 1 && "${HAS_WIN}" -eq 0 ]]; then
+        BUILD_TYPE="linux"
+    elif [[ "${HAS_LINUX}" -eq 1 && "${HAS_WIN}" -eq 1 ]]; then
+        if [[ -r /dev/tty ]]; then
+            echo "Both Native Linux and Windows/Proton Crawl executables were found."
+            echo "  1) Native Linux (x86_64)"
+            echo "  2) Windows / Proton (32-bit x86)"
+            printf "Select build to mod [1]: " >/dev/tty
+            choice=""
+            IFS= read -r choice </dev/tty || true
+            if [[ "${choice}" == "2" ]]; then
+                BUILD_TYPE="proton"
+            else
+                BUILD_TYPE="linux"
+            fi
+        else
+            BUILD_TYPE="linux"
+            echo "Note: Both Native Linux and Windows/Proton executables found; defaulting to Native Linux (use --platform proton to override)."
+        fi
+    else
+        echo "Error: Could not find Crawl.x86_64, Crawl.x86, or Crawl.exe in ${GAME_DIR}." >&2
+        exit 1
+    fi
+fi
+
+if [[ "${BUILD_TYPE}" == "proton" ]]; then
+    BUILD_LABEL="Windows / Proton (32-bit x86)"
+else
+    BUILD_LABEL="Native Linux (x86_64)"
+fi
+echo "Target build: ${BUILD_LABEL}"
 
 TMPDIR_WORK="$(mktemp -d)"
 trap 'rm -rf "${TMPDIR_WORK}"' EXIT
@@ -237,31 +335,53 @@ else
     echo "Warning: Could not resolve latest commit SHA via GitHub API; falling back to branch '${BRANCH}'."
 fi
 
-# 1. Install BepInEx Linux x64 if missing or forced
-if [[ "${FORCE_BEPINEX}" -eq 1 || ! -f "${GAME_DIR}/BepInEx/core/BepInEx.dll" || ! -f "${GAME_DIR}/libdoorstop.so" ]]; then
-    echo "Downloading BepInEx ${BEPINEX_VERSION} (Linux x64)..."
-    BEPINEX_ZIP="${TMPDIR_WORK}/bepinex_linux_x64.zip"
-    curl -fsSL -o "${BEPINEX_ZIP}" "${BEPINEX_LINUX_URL}"
-    if [[ ! -s "${BEPINEX_ZIP}" ]]; then
-        echo "Error: Failed to download BepInEx archive." >&2
-        exit 1
+# 1-3. Install the matching BepInEx loader and launcher for the detected build
+if [[ "${BUILD_TYPE}" == "linux" ]]; then
+    if [[ "${FORCE_BEPINEX}" -eq 1 || ! -f "${GAME_DIR}/BepInEx/core/BepInEx.dll" || ! -f "${GAME_DIR}/libdoorstop.so" ]]; then
+        echo "Downloading BepInEx ${BEPINEX_VERSION} (Linux x64)..."
+        BEPINEX_ZIP="${TMPDIR_WORK}/bepinex_linux_x64.zip"
+        curl -fsSL -o "${BEPINEX_ZIP}" "${BEPINEX_LINUX_URL}"
+        if [[ ! -s "${BEPINEX_ZIP}" ]]; then
+            echo "Error: Failed to download BepInEx archive." >&2
+            exit 1
+        fi
+        echo "Extracting BepInEx into ${GAME_DIR}..."
+        extract_zip "${BEPINEX_ZIP}" "${GAME_DIR}"
+        chmod +x "${GAME_DIR}/libdoorstop.so"
+    else
+        echo "BepInEx (Linux x64) is already installed (use --force-bepinex to reinstall)."
     fi
-    echo "Extracting BepInEx into ${GAME_DIR}..."
-    extract_zip "${BEPINEX_ZIP}" "${GAME_DIR}"
-    chmod +x "${GAME_DIR}/libdoorstop.so"
+
+    # Always install our Steam-compatible run_bepinex.sh AFTER BepInEx extraction
+    echo "Updating run_bepinex.sh..."
+    download_file "${RAW_BASE}/prebuilt/run_bepinex.sh${CACHE_QS}" "${GAME_DIR}/run_bepinex.sh"
+    chmod +x "${GAME_DIR}/run_bepinex.sh"
+
+    # Ensure libmonosgen-2.0.so symlink exists for MonoMod on Crawl's Unity 5.4 Mono
+    if [[ ! -e "${GAME_DIR}/libmonosgen-2.0.so" && -f "${GAME_DIR}/Crawl_Data/Mono/x86_64/libmono.so" ]]; then
+        ln -sf "Crawl_Data/Mono/x86_64/libmono.so" "${GAME_DIR}/libmonosgen-2.0.so"
+        echo "Created symlink libmonosgen-2.0.so -> Crawl_Data/Mono/x86_64/libmono.so"
+    fi
 else
-    echo "BepInEx is already installed (use --force-bepinex to reinstall)."
-fi
+    if [[ "${FORCE_BEPINEX}" -eq 1 || ! -f "${GAME_DIR}/BepInEx/core/BepInEx.dll" || ! -f "${GAME_DIR}/winhttp.dll" || ! -f "${GAME_DIR}/doorstop_config.ini" ]]; then
+        echo "Downloading BepInEx ${BEPINEX_VERSION} (Windows x86 for Proton)..."
+        BEPINEX_ZIP="${TMPDIR_WORK}/bepinex_win_x86.zip"
+        curl -fsSL -o "${BEPINEX_ZIP}" "${BEPINEX_WIN_URL}"
+        if [[ ! -s "${BEPINEX_ZIP}" ]]; then
+            echo "Error: Failed to download BepInEx archive." >&2
+            exit 1
+        fi
+        echo "Extracting BepInEx into ${GAME_DIR}..."
+        extract_zip "${BEPINEX_ZIP}" "${GAME_DIR}"
+    else
+        echo "BepInEx (Windows x86) is already installed (use --force-bepinex to reinstall)."
+    fi
 
-# 2. Always install our Steam-compatible run_bepinex.sh AFTER BepInEx extraction
-echo "Updating run_bepinex.sh..."
-download_file "${RAW_BASE}/prebuilt/run_bepinex.sh${CACHE_QS}" "${GAME_DIR}/run_bepinex.sh"
-chmod +x "${GAME_DIR}/run_bepinex.sh"
-
-# 3. Ensure libmonosgen-2.0.so symlink exists for MonoMod on Crawl's Unity 5.4 Mono
-if [[ ! -e "${GAME_DIR}/libmonosgen-2.0.so" && -f "${GAME_DIR}/Crawl_Data/Mono/x86_64/libmono.so" ]]; then
-    ln -sf "Crawl_Data/Mono/x86_64/libmono.so" "${GAME_DIR}/libmonosgen-2.0.so"
-    echo "Created symlink libmonosgen-2.0.so -> Crawl_Data/Mono/x86_64/libmono.so"
+    if [[ -f "${GAME_DIR}/run_bepinex.sh" || -f "${GAME_DIR}/libdoorstop.so" ]]; then
+        echo "Note: Found leftover Native Linux loader files (run_bepinex.sh / libdoorstop.so)."
+        echo "      Make sure to replace './run_bepinex.sh %command%' in Steam Launch Options"
+        echo "      with: WINEDLLOVERRIDES=\"winhttp=n,b\" %command%"
+    fi
 fi
 
 # 4. Ensure BepInEx.cfg exists with HideManagerGameObject = true
@@ -286,13 +406,20 @@ printf '%s\n' "${VERSION_TAG}" > "${PLUGIN_DIR}/.version"
 echo ""
 echo "================================================================"
 echo " Crawl Online Mod installed successfully!"
+echo " Build    : ${BUILD_LABEL}"
 echo " Location : ${PLUGIN_DIR}/CrawlOnline.dll"
 echo " Version  : ${VERSION_TAG}"
 echo "================================================================"
 echo ""
-echo "First-time Steam setup (Linux):"
-echo "  Right-click Crawl in Steam -> Properties -> Launch Options:"
-echo "    ./run_bepinex.sh %command%"
+if [[ "${BUILD_TYPE}" == "proton" ]]; then
+    echo "First-time Steam setup (Windows / Proton / Steam Deck):"
+    echo "  Right-click Crawl in Steam -> Properties -> Launch Options:"
+    echo '    WINEDLLOVERRIDES="winhttp=n,b" %command%'
+else
+    echo "First-time Steam setup (Native Linux):"
+    echo "  Right-click Crawl in Steam -> Properties -> Launch Options:"
+    echo "    ./run_bepinex.sh %command%"
+fi
 echo ""
 echo "In-game: press F9 to open/hide the Crawl Online lobby window."
 echo "To update later, simply re-run this installer!"
