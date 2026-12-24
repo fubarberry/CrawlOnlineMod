@@ -1,0 +1,94 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net35</TargetFramework>
+    <AssemblyName>CrawlOnline</AssemblyName>
+    <RootNamespace>CrawlOnline</RootNamespace>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <LangVersion>7.3</LangVersion>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <Optimize>true</Optimize>
+    <DebugType>portable</DebugType>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoStdLib>true</NoStdLib>
+    <NoConfig>true</NoConfig>
+    <AddAdditionalExplicitAssemblyReferences>false</AddAdditionalExplicitAssemblyReferences>
+    <FrameworkPathOverride>$(CrawlGameDir)\Crawl_Data\Managed</FrameworkPathOverride>
+    <CrawlGameDir Condition="'$(CrawlGameDir)' == ''">$(MSBuildProjectDirectory)\game</CrawlGameDir>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="src\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Crawl's exact Unity 5.4 Mono BCL (2.0.5.0 / net35 profile) -->
+    <Reference Include="mscorlib">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\mscorlib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\System.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Core">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\System.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- BepInEx 5 & HarmonyX -->
+    <Reference Include="BepInEx">
+      <HintPath>$(CrawlGameDir)\BepInEx\core\BepInEx.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(CrawlGameDir)\BepInEx\core\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- Unity & Crawl Game Assemblies -->
+    <Reference Include="UnityEngine">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="ex2D.Runtime">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\ex2D.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Assembly-CSharp-firstpass">
+      <HintPath>$(CrawlGameDir)\Crawl_Data\Managed\Assembly-CSharp-firstpass.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="DeployToBepInEx" AfterTargets="Build">
+    <PropertyGroup>
+      <PluginDir>$(CrawlGameDir)\BepInEx\plugins\CrawlOnline</PluginDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(PluginDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PluginDir)" SkipUnchangedFiles="true" />
+    <Message Importance="high" Text="Deployed CrawlOnline.dll -> $(PluginDir)/CrawlOnline.dll" />
+  </Target>
+
+  <Target Name="UpdatePrebuilt" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <PrebuiltDir>$(MSBuildProjectDirectory)\prebuilt</PrebuiltDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(PrebuiltDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PrebuiltDir)" SkipUnchangedFiles="true" />
+    <Message Importance="high" Text="Updated prebuilt -> $(PrebuiltDir)/CrawlOnline.dll" />
+  </Target>
+</Project>

@@ -1,0 +1,11 @@
+# Build outputs
+bin/
+obj/
+CrawlOnline.Tests/bin/
+CrawlOnline.Tests/obj/
+
+# Release artifacts & local logs
+dist/
+
+# Local symlink to Crawl Steam installation
+game
