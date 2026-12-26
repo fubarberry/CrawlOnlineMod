@@ -50,6 +50,8 @@ namespace CrawlOnline.Sync
         private bool _hasPendingMapCheck;
         private int _pendingCheckRooms;
         private int _pendingCheckHash;
+        private Room _lastTrackedRoom;
+        private bool _lastRoomDoorsLocked;
 
         private static readonly FieldInfo FiHealthCurrent = AccessTools.Field(typeof(Health), "m_healthCurrent");
         private static readonly FieldInfo FiHealthMaxFinal = AccessTools.Field(typeof(Health), "m_healthMaxFinal");
@@ -71,6 +73,10 @@ namespace CrawlOnline.Sync
         private static readonly FieldInfo FiMgActionOnFinish = AccessTools.Field(typeof(MapGenerator), "m_actionOnFinish");
         private static readonly FieldInfo FiMgActionOnFirstRoom = AccessTools.Field(typeof(MapGenerator), "m_actionOnFirstRoomFinished");
         private static readonly FieldInfo FiRoomStairs = AccessTools.Field(typeof(Room), "m_stairs");
+        private static readonly FieldInfo FiRoomDoorLocks = AccessTools.Field(typeof(Room), "m_doorLocks");
+        private static readonly FieldInfo FiBreakableLocked = AccessTools.Field(typeof(PropDoorLockBreakable), "m_locked");
+        private static readonly FieldInfo FiPlateLocked = AccessTools.Field(typeof(PropDoorLockPlate), "m_locked");
+        private static readonly FieldInfo FiActionableLocked = AccessTools.Field(typeof(PropDoorLockActionable), "m_locked");
 
         public bool ApplyingHostAuth { get { return _applyingHostAuth; } }
         public string MapCheckStatus { get { return _mapCheckStatus; } }
@@ -100,6 +106,8 @@ namespace CrawlOnline.Sync
             _nextEnemyKey = 1;
             _sentMapCheck = false;
             _clientManualMapReady = false;
+            _lastTrackedRoom = null;
+            _lastRoomDoorsLocked = false;
             _mapCheckStatus = "Building";
         }
 
@@ -203,6 +211,18 @@ namespace CrawlOnline.Sync
             }
 
             if (_session.State != SessionState.InGame) return;
+
+            Room curRoom = SystemLevel.GetCurrentRoom();
+            if (curRoom != null)
+            {
+                bool curLocked = curRoom.GetDoorsLocked();
+                if (curRoom == _lastTrackedRoom && _lastRoomDoorsLocked && !curLocked)
+                {
+                    BroadcastRoomState(curRoom, false);
+                }
+                _lastTrackedRoom = curRoom;
+                _lastRoomDoorsLocked = curLocked;
+            }
 
             float now = Time.realtimeSinceStartup;
             float interval = 1f / Mathf.Clamp(snapshotRateHz, 5f, 30f);
@@ -474,10 +494,7 @@ namespace CrawlOnline.Sync
                     {
                         int roomHash; bool locked; bool encEnded;
                         NetProtocol.ReadRoomStateSync(r, out roomHash, out locked, out encEnded);
-                        if (encEnded && Singleton<SystemLevel>.HasInstance())
-                        {
-                            SystemLevel.OnEncounterEnded();
-                        }
+                        ApplyRoomStateSync(roomHash, locked, encEnded);
                     }
                     break;
 
@@ -562,9 +579,16 @@ namespace CrawlOnline.Sync
             }
             else
             {
-                target = FindEnemyObject(targetId, prefabName, px, py);
+                target = FindHealthTarget(targetId, prefabName, px, py);
             }
-            if (target == null) return;
+            if (target == null)
+            {
+                if (isKill)
+                {
+                    CrawlOnlinePlugin.Log.LogWarning("[WorldSync] Could not find kill target id=" + targetId + " prefab=" + prefabName + " pos=(" + px.ToString("F1") + "," + py.ToString("F1") + ")");
+                }
+                return;
+            }
 
             Health h = target.GetComponent<Health>();
             if (h == null) return;
@@ -826,10 +850,160 @@ namespace CrawlOnline.Sync
             }
         }
 
+        private void ApplyRoomStateSync(int roomHash, bool locked, bool encEnded)
+        {
+            if (!Singleton<SystemLevel>.HasInstance()) return;
+
+            if (encEnded)
+            {
+                SystemLevel.OnEncounterEnded();
+            }
+
+            if (locked) return;
+
+            Room room = FindRoomByHash(roomHash);
+            if (room == null || !room.GetDoorsLocked() || FiRoomDoorLocks == null) return;
+
+            List<IDoorLock> locks = FiRoomDoorLocks.GetValue(room) as List<IDoorLock>;
+            if (locks == null || locks.Count == 0) return;
+
+            int reconciled = 0;
+            _applyingHostAuth = true;
+            try
+            {
+                for (int i = 0; i < locks.Count; i++)
+                {
+                    IDoorLock dl = locks[i];
+                    if (dl == null || !dl.GetLocked()) continue;
+
+                    PropDoorLockBreakable breakable = dl as PropDoorLockBreakable;
+                    if (breakable != null)
+                    {
+                        Health h = breakable.GetComponent<Health>();
+                        if (h != null && h.IsAlive())
+                        {
+                            h.InstaKill(new DamageInfo(9999f, 0f, 0f, Vector2.right, new DamageSource(breakable.gameObject, breakable.gameObject, null)));
+                        }
+                        if (breakable.GetLocked())
+                        {
+                            if (FiBreakableLocked != null) FiBreakableLocked.SetValue(breakable, false);
+                            Collider col = breakable.GetComponent<Collider>();
+                            if (col != null) col.enabled = false;
+                        }
+                        reconciled++;
+                        continue;
+                    }
+
+                    PropDoorLockPlate plate = dl as PropDoorLockPlate;
+                    if (plate != null)
+                    {
+                        if (FiPlateLocked != null) FiPlateLocked.SetValue(plate, false);
+                        Collider col = plate.GetComponent<Collider>();
+                        if (col != null) col.enabled = false;
+                        AnimStateMachine asm = plate.GetComponent<AnimStateMachine>();
+                        if (asm != null) asm.SetStateIfFound("Activate");
+                        reconciled++;
+                        continue;
+                    }
+
+                    PropDoorLockActionable actionable = dl as PropDoorLockActionable;
+                    if (actionable != null)
+                    {
+                        if (FiActionableLocked != null) FiActionableLocked.SetValue(actionable, false);
+                        Collider col = actionable.GetComponent<Collider>();
+                        if (col != null) col.enabled = false;
+                        AnimStateMachine asm = actionable.GetComponent<AnimStateMachine>();
+                        if (asm != null) asm.SetStateIfFound("Depleted");
+                        reconciled++;
+                    }
+                }
+            }
+            finally
+            {
+                _applyingHostAuth = false;
+            }
+
+            if (reconciled > 0)
+            {
+                CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Reconciled host room unlock (hash=" + roomHash + ", locks=" + reconciled + ")");
+            }
+        }
+
+        private static Room FindRoomByHash(int roomHash)
+        {
+            if (roomHash == 0) return null;
+            Room cur = SystemLevel.GetCurrentRoom();
+            if (cur != null && GetRoomHash(cur) == roomHash) return cur;
+
+            Room[] rooms = UnityEngine.Object.FindObjectsOfType<Room>();
+            for (int i = 0; i < rooms.Length; i++)
+            {
+                Room r = rooms[i];
+                if (r != null && GetRoomHash(r) == roomHash) return r;
+            }
+            return null;
+        }
+
+        private GameObject FindHealthTarget(int key, string prefabName, float px, float py)
+        {
+            GameObject enemy = FindEnemyObject(key, prefabName, px, py);
+            if (enemy != null) return enemy;
+
+            string targetName = StripCloneSuffix(prefabName);
+            Health[] roomHealths = null;
+            if (Singleton<SystemLevel>.HasInstance())
+            {
+                Room curRoom = SystemLevel.GetCurrentRoom();
+                if (curRoom != null)
+                {
+                    roomHealths = curRoom.GetComponentsInChildren<Health>(false);
+                    GameObject inRoom = FindBestHealthInArray(roomHealths, targetName, px, py, 32f * 32f);
+                    if (inRoom != null) return inRoom;
+                }
+            }
+
+            Health[] allHealths = UnityEngine.Object.FindObjectsOfType<Health>();
+            GameObject inScene = FindBestHealthInArray(allHealths, targetName, px, py, 32f * 32f);
+            if (inScene != null) return inScene;
+
+            if (roomHealths != null)
+            {
+                return FindBestHealthInArray(roomHealths, targetName, px, py, 160f * 160f);
+            }
+            return null;
+        }
+
+        private static GameObject FindBestHealthInArray(Health[] candidates, string targetName, float px, float py, float maxDistSq)
+        {
+            if (candidates == null || candidates.Length == 0) return null;
+            GameObject best = null;
+            float bestDistSq = maxDistSq;
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                Health h = candidates[i];
+                if (h == null || h.gameObject == null || !h.gameObject.activeInHierarchy || !h.IsAlive()) continue;
+                GameObject go = h.gameObject;
+                if (FindPlayerSlotByGameObject(go) >= 0) continue;
+                Player p = go.GetComponent<Player>();
+                if (p != null && p.GetPlayerData() != null) continue;
+                if (!string.IsNullOrEmpty(targetName) && StripCloneSuffix(go.name) != targetName) continue;
+
+                float dx = go.transform.position.x - px;
+                float dy = go.transform.position.y - py;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < bestDistSq)
+                {
+                    bestDistSq = d2;
+                    best = go;
+                }
+            }
+            return best;
+        }
+
         private GameObject FindEnemyObject(int key, string prefabName, float px, float py)
         {
             GameObject found;
-            if (key != 0 && _keyToEnemy.TryGetValue(key, out found) && found != null)
+            if (key != 0 && _keyToEnemy.TryGetValue(key, out found) && found != null && found.activeInHierarchy)
             {
                 return found;
             }
@@ -837,13 +1011,16 @@ namespace CrawlOnline.Sync
             List<GameObject> spawned = Singleton<SystemLevel>.Instance.GetMonstersSpawned();
             if (spawned == null) return null;
 
+            string targetName = StripCloneSuffix(prefabName);
             GameObject best = null;
-            float bestDistSq = 9f; // 3 units fallback match
+            float bestDistSq = SNAP_DIST * SNAP_DIST;
             for (int i = 0; i < spawned.Count; i++)
             {
                 GameObject m = spawned[i];
                 if (m == null || !m.activeInHierarchy) continue;
-                if (!string.IsNullOrEmpty(prefabName) && m.name != prefabName) continue;
+                Health h = m.GetComponent<Health>();
+                if (h != null && !h.IsAlive()) continue;
+                if (!string.IsNullOrEmpty(targetName) && StripCloneSuffix(m.name) != targetName) continue;
                 float dx = m.transform.position.x - px;
                 float dy = m.transform.position.y - py;
                 float d2 = dx * dx + dy * dy;
