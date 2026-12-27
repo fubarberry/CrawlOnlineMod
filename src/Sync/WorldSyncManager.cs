@@ -47,6 +47,12 @@ namespace CrawlOnline.Sync
         private readonly Dictionary<Room, string> _roomPrefabNames = new Dictionary<Room, string>();
         private readonly Dictionary<GameObject, ReconError> _reconErrors = new Dictionary<GameObject, ReconError>();
         private readonly List<GameObject> _reconKeys = new List<GameObject>();
+        private readonly Dictionary<GameObject, float> _enemyLastHostSeenTime = new Dictionary<GameObject, float>();
+        private readonly List<GameObject> _phantomCleanupList = new List<GameObject>();
+        private readonly float[] _stateMismatchStart = new float[NetConstants.MAX_PLAYERS];
+        private int _hostRoomMismatchHash;
+        private float _hostRoomMismatchStart;
+        private float _lastSnapshotReceivedTime;
         private readonly PlayerSnapshot[] _playerSnaps = new PlayerSnapshot[NetConstants.MAX_PLAYERS];
         private readonly List<EnemySnapshot> _enemySnaps = new List<EnemySnapshot>(NetConstants.MAX_SNAPSHOT_ENEMIES);
         private readonly PlayerStatsSnapshot[] _statsSnaps = new PlayerStatsSnapshot[NetConstants.MAX_PLAYERS];
@@ -102,6 +108,13 @@ namespace CrawlOnline.Sync
         private static readonly FieldInfo FiEvolvePlayerSub = AccessTools.Field(typeof(MenuEvolvePlayer), "m_evolve");
         private static readonly MethodInfo MiEvolveInitMonsterButtons = AccessTools.Method(typeof(MenuEvolvePlayer), "InitMonsterButtons");
         private static readonly MethodInfo MiEvolveUpdateWrathText = AccessTools.Method(typeof(MenuEvolvePlayer), "UpdateWrathText");
+        private static readonly MethodInfo MiGhostDespawnFodderIndicator = AccessTools.Method(typeof(Ghost), "DespawnFodderIndicator", new Type[] { typeof(int) });
+        private static readonly FieldInfo FiPropTrapInside = AccessTools.Field(typeof(PropTrap), "m_actionerInside");
+        private static readonly FieldInfo FiPropTrapData = AccessTools.Field(typeof(PropTrap), "m_actionerData");
+        private static readonly MethodInfo MiPropTrapRelease = AccessTools.Method(typeof(PropTrap), "ReleasePlayer", new Type[0]);
+        private static readonly FieldInfo FiPropFodderInside = AccessTools.Field(typeof(PropFodder), "m_actionerInside");
+        private static readonly FieldInfo FiPropFodderData = AccessTools.Field(typeof(PropFodder), "m_actionerData");
+        private static readonly MethodInfo MiPropFodderRelease = AccessTools.Method(typeof(PropFodder), "ReleasePlayer", new Type[0]);
 
         public bool ApplyingHostAuth { get { return _applyingHostAuth; } }
         public string MapCheckStatus { get { return _mapCheckStatus; } }
@@ -140,6 +153,15 @@ namespace CrawlOnline.Sync
             _roomPrefabNames.Clear();
             _reconErrors.Clear();
             _reconKeys.Clear();
+            _enemyLastHostSeenTime.Clear();
+            _phantomCleanupList.Clear();
+            for (int i = 0; i < NetConstants.MAX_PLAYERS; i++)
+            {
+                _stateMismatchStart[i] = 0f;
+            }
+            _hostRoomMismatchHash = 0;
+            _hostRoomMismatchStart = 0f;
+            _lastSnapshotReceivedTime = 0f;
             _nextEnemyKey = 1;
             _sentMapCheck = false;
             _clientManualMapReady = false;
@@ -379,6 +401,51 @@ namespace CrawlOnline.Sync
             _session.Transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_RELIABLE, true);
         }
 
+        public void OnHostFodderSpawned(PlayerData ownerPd, Vector2 position)
+        {
+            if (!_session.IsHost || _session.State != SessionState.InGame || ownerPd == null || !Singleton<SystemLevel>.HasInstance()) return;
+            GameObject prefab = ownerPd.GetFodderPrefab();
+            string targetName = prefab != null ? StripCloneSuffix(prefab.name) : string.Empty;
+
+            GameObject spawnedObj = null;
+            List<GameObject> spawned = Singleton<SystemLevel>.Instance.GetMonstersSpawned();
+            if (spawned != null)
+            {
+                float bestDistSq = 36f * 36f;
+                for (int i = spawned.Count - 1; i >= 0; i--)
+                {
+                    GameObject m = spawned[i];
+                    if (m == null || !m.activeInHierarchy) continue;
+                    Player p = m.GetComponent<Player>();
+                    if (p == null || p.GetPlayerData() != null) continue;
+                    if (!string.IsNullOrEmpty(targetName) && StripCloneSuffix(m.name) != targetName) continue;
+                    float dx = m.transform.position.x - position.x;
+                    float dy = m.transform.position.y - position.y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < bestDistSq)
+                    {
+                        bestDistSq = d2;
+                        spawnedObj = m;
+                    }
+                }
+            }
+
+            int entityKey = 0;
+            if (spawnedObj != null)
+            {
+                RegisterMonster(spawnedObj);
+                entityKey = GetEnemyKey(spawnedObj);
+                if (string.IsNullOrEmpty(targetName))
+                {
+                    targetName = StripCloneSuffix(spawnedObj.name);
+                }
+            }
+
+            byte[] pkt = NetProtocol.WriteSpawnFodder((byte)ownerPd.Id, entityKey, targetName, position.x, position.y);
+            _session.Transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_RELIABLE, true);
+            CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Broadcast fodder spawn: owner=P" + (ownerPd.Id + 1) + " key=" + entityKey + " prefab=" + targetName);
+        }
+
         public void BroadcastRoomState(Room room, bool encounterEnded)
         {
             if (!_session.IsHost || _session.State != SessionState.InGame) return;
@@ -512,7 +579,7 @@ namespace CrawlOnline.Sync
                     {
                         uint tick; int roomHash; PlayerSnapshot[] players; EnemySnapshot[] enemies;
                         NetProtocol.ReadWorldSnapshot(r, out tick, out roomHash, out players, out enemies);
-                        ApplySnapshot(players, enemies);
+                        ApplySnapshot(roomHash, players, enemies);
                     }
                     break;
 
@@ -590,36 +657,128 @@ namespace CrawlOnline.Sync
                         ApplyEvolveSync(evolvePlayers);
                     }
                     break;
+
+                case PacketType.S2C_SpawnFodder:
+                    {
+                        byte ownerSlot; int entityKey; string prefabName; float px; float py;
+                        NetProtocol.ReadSpawnFodder(r, out ownerSlot, out entityKey, out prefabName, out px, out py);
+                        ApplyFodderSpawn(ownerSlot, entityKey, prefabName, px, py);
+                    }
+                    break;
             }
         }
 
-        private void ApplySnapshot(PlayerSnapshot[] players, EnemySnapshot[] enemies)
+        private void ApplySnapshot(int roomHash, PlayerSnapshot[] players, EnemySnapshot[] enemies)
         {
             if (!Singleton<SystemPlayers>.HasInstance()) return;
 
+            float now = Time.realtimeSinceStartup;
             float rttSec = _session.GetHostRttSeconds();
+            Room hostRoom = FindRoomByHash(roomHash);
+            Room curRoom = Singleton<SystemLevel>.HasInstance() ? SystemLevel.GetCurrentRoom() : null;
+
+            // Keep client's active room/camera aligned with the host's room
+            if (roomHash != 0 && hostRoom != null && curRoom != hostRoom && Singleton<SystemLevel>.HasInstance())
+            {
+                if (_hostRoomMismatchHash != roomHash)
+                {
+                    _hostRoomMismatchHash = roomHash;
+                    _hostRoomMismatchStart = now;
+                }
+                else if (now - _hostRoomMismatchStart >= 0.4f)
+                {
+                    _hostRoomMismatchStart = now;
+                    PlayerData heroPd = SystemPlayers.GetHeroPlayerData();
+                    if (heroPd != null && heroPd.GameObject != null && !hostRoom.IsPointInRoom(heroPd.GameObject.transform.position))
+                    {
+                        for (int i = 0; i < players.Length; i++)
+                        {
+                            if (players[i].Active && players[i].IsHero)
+                            {
+                                ReleasePlayerFromTrapsIfFar(heroPd, players[i].PosX, players[i].PosY);
+                                TeleportObject(heroPd.GameObject, players[i].PosX, players[i].PosY);
+                                _reconErrors.Remove(heroPd.GameObject);
+                                break;
+                            }
+                        }
+                    }
+                    Singleton<SystemLevel>.Get.OnHeroTouchedRoom(hostRoom);
+                    CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Synced client room/camera to host room (hash=" + roomHash + ")");
+                }
+            }
+            else
+            {
+                _hostRoomMismatchHash = 0;
+                _hostRoomMismatchStart = 0f;
+            }
 
             for (int i = 0; i < players.Length; i++)
             {
                 PlayerSnapshot ps = players[i];
                 if (!ps.Active) continue;
                 PlayerData pd = SystemPlayers.GetPlayer(ps.SlotIndex);
-                if (pd == null || pd.GameObject == null) continue;
-                if (pd.IsAlive != ps.IsAlive || pd.IsHero != ps.IsHero) continue;
+                if (pd == null) continue;
 
-                bool isLocalPred = (ps.SlotIndex == _session.LocalSlot && _session.IsLocalPredictionActiveNow);
-                float lead = isLocalPred
-                    ? Mathf.Clamp(rttSec, 0f, MAX_LOCAL_EXTRAP_SEC)
-                    : Mathf.Clamp(rttSec * 0.5f, 0f, MAX_REMOTE_EXTRAP_SEC);
-                float targetX = ps.PosX + ps.VelX * lead;
-                float targetY = ps.PosY + ps.VelY * lead;
-                float deadband = isLocalPred
-                    ? Mathf.Lerp(LOCAL_DEADBAND_MIN, LOCAL_DEADBAND_MAX, Mathf.Clamp01(rttSec / 0.18f))
-                    : REMOTE_DEADBAND_DIST;
-                float snapDist = isLocalPred ? LOCAL_SNAP_DIST : REMOTE_SNAP_DIST;
-                float rate = isLocalPred ? LOCAL_BLEND_RATE : REMOTE_BLEND_RATE;
+                // Recover non-hero players stuck alive on client after dying on host
+                if (pd.IsAlive != ps.IsAlive)
+                {
+                    if (!pd.IsHero && !ps.IsHero && pd.IsAlive && !ps.IsAlive && Singleton<SystemLevel>.HasInstance())
+                    {
+                        if (_stateMismatchStart[ps.SlotIndex] <= 0f)
+                        {
+                            _stateMismatchStart[ps.SlotIndex] = now;
+                        }
+                        else if (now - _stateMismatchStart[ps.SlotIndex] >= 1.2f)
+                        {
+                            _stateMismatchStart[ps.SlotIndex] = 0f;
+                            _applyingHostAuth = true;
+                            try
+                            {
+                                if (pd.GameObject != null)
+                                {
+                                    ReleasePlayerFromTrapsIfFar(pd, ps.PosX, ps.PosY);
+                                    pd.GameObject.Despawn();
+                                    pd.OnGameObjectUnassigned();
+                                }
+                                if (FiPlayerDataAlive != null) FiPlayerDataAlive.SetValue(pd, false);
+                                Singleton<SystemLevel>.Get.SpawnGhost(pd, new Vector2(ps.PosX, ps.PosY), 0f);
+                                CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Recovered stuck alive->ghost state for P" + (ps.SlotIndex + 1));
+                            }
+                            finally
+                            {
+                                _applyingHostAuth = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _stateMismatchStart[ps.SlotIndex] = 0f;
 
-                QueuePositionReconciliation(pd.GameObject, targetX, targetY, deadband, snapDist, rate);
+                if (pd.GameObject == null || pd.IsHero != ps.IsHero) continue;
+
+                if (hostRoom != null && hostRoom.IsPointInRoom(new Vector2(ps.PosX, ps.PosY)) && !hostRoom.IsPointInRoom(pd.GameObject.transform.position))
+                {
+                    ReleasePlayerFromTrapsIfFar(pd, ps.PosX, ps.PosY);
+                    TeleportObject(pd.GameObject, ps.PosX, ps.PosY);
+                    _reconErrors.Remove(pd.GameObject);
+                }
+                else
+                {
+                    bool isLocalPred = (ps.SlotIndex == _session.LocalSlot && _session.IsLocalPredictionActiveNow);
+                    float lead = isLocalPred
+                        ? Mathf.Clamp(rttSec, 0f, MAX_LOCAL_EXTRAP_SEC)
+                        : Mathf.Clamp(rttSec * 0.5f, 0f, MAX_REMOTE_EXTRAP_SEC);
+                    float targetX = ps.PosX + ps.VelX * lead;
+                    float targetY = ps.PosY + ps.VelY * lead;
+                    float deadband = isLocalPred
+                        ? Mathf.Lerp(LOCAL_DEADBAND_MIN, LOCAL_DEADBAND_MAX, Mathf.Clamp01(rttSec / 0.18f))
+                        : REMOTE_DEADBAND_DIST;
+                    float snapDist = isLocalPred ? LOCAL_SNAP_DIST : REMOTE_SNAP_DIST;
+                    float rate = isLocalPred ? LOCAL_BLEND_RATE : REMOTE_BLEND_RATE;
+
+                    QueuePositionReconciliation(pd.GameObject, targetX, targetY, deadband, snapDist, rate);
+                }
+
                 if (ps.SlotIndex != _session.LocalSlot)
                 {
                     PlayerMovement pm = pd.GameObject.GetComponent<PlayerMovement>();
@@ -649,22 +808,69 @@ namespace CrawlOnline.Sync
                 }
             }
 
-            if (enemies == null || enemies.Length == 0) return;
-            for (int i = 0; i < enemies.Length; i++)
+            if (enemies != null)
             {
-                EnemySnapshot es = enemies[i];
-                GameObject target = FindEnemyObject(es.EntityKey, es.PrefabName, es.PosX, es.PosY);
-                if (target == null) continue;
-                QueuePositionReconciliation(target, es.PosX, es.PosY, REMOTE_DEADBAND_DIST, REMOTE_SNAP_DIST, REMOTE_BLEND_RATE);
-                if (es.MaxHp > 0f)
+                for (int i = 0; i < enemies.Length; i++)
                 {
-                    Health h = target.GetComponent<Health>();
-                    if (h != null && Mathf.Abs(h.GetHealthCurrent() - es.Hp) > 0.25f)
+                    EnemySnapshot es = enemies[i];
+                    GameObject target = FindEnemyObject(es.EntityKey, es.PrefabName, es.PosX, es.PosY);
+                    if (target == null && es.EntityKey != 0 && es.Hp > 0f)
                     {
-                        SetHealthCurrentDirect(h, Mathf.Max(0.01f, es.Hp));
+                        target = SpawnMissingAiEnemy(es.EntityKey, es.PrefabName, es.PosX, es.PosY);
+                    }
+                    if (target == null) continue;
+                    _enemyLastHostSeenTime[target] = now;
+                    QueuePositionReconciliation(target, es.PosX, es.PosY, REMOTE_DEADBAND_DIST, REMOTE_SNAP_DIST, REMOTE_BLEND_RATE);
+                    if (es.MaxHp > 0f)
+                    {
+                        Health h = target.GetComponent<Health>();
+                        if (h != null && Mathf.Abs(h.GetHealthCurrent() - es.Hp) > 0.25f)
+                        {
+                            SetHealthCurrentDirect(h, Mathf.Max(0.01f, es.Hp));
+                        }
+                    }
+                }
+
+                // Clean up phantom AI enemies (e.g. unsynced fodder) that don't exist on the host
+                if (enemies.Length < NetConstants.MAX_SNAPSHOT_ENEMIES && _lastSnapshotReceivedTime > 0f && now - _lastSnapshotReceivedTime < 1.0f && Singleton<SystemLevel>.HasInstance())
+                {
+                    List<GameObject> spawned = Singleton<SystemLevel>.Instance.GetMonstersSpawned();
+                    if (spawned != null)
+                    {
+                        _phantomCleanupList.Clear();
+                        for (int i = 0; i < spawned.Count; i++)
+                        {
+                            GameObject m = spawned[i];
+                            if (m == null || !m.activeInHierarchy) continue;
+                            Player p = m.GetComponent<Player>();
+                            if (p == null || p.GetPlayerData() != null) continue;
+                            float lastSeen;
+                            if (!_enemyLastHostSeenTime.TryGetValue(m, out lastSeen))
+                            {
+                                _enemyLastHostSeenTime[m] = now;
+                            }
+                            else if (now - lastSeen > 1.5f)
+                            {
+                                _phantomCleanupList.Add(m);
+                            }
+                        }
+                        for (int i = 0; i < _phantomCleanupList.Count; i++)
+                        {
+                            GameObject phantom = _phantomCleanupList[i];
+                            _enemyLastHostSeenTime.Remove(phantom);
+                            UnregisterMonster(phantom);
+                            _reconErrors.Remove(phantom);
+                            if (phantom != null && phantom.activeInHierarchy)
+                            {
+                                CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Despawned phantom AI entity not on host: " + phantom.name);
+                                phantom.Despawn();
+                            }
+                        }
                     }
                 }
             }
+
+            _lastSnapshotReceivedTime = now;
         }
 
         private void ApplyHealthEvent(bool isPlayer, int targetId, string prefabName, float px, float py, float newHp, float maxHp, bool isKill, int attackerSlot)
@@ -806,6 +1012,110 @@ namespace CrawlOnline.Sync
             CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Spawned host-authoritative monster '" + targetName + "' for P" + (slot + 1));
         }
 
+        private void ApplyFodderSpawn(byte ownerSlot, int entityKey, string prefabName, float posX, float posY)
+        {
+            if (!Singleton<SystemLevel>.HasInstance()) return;
+
+            GameObject existing;
+            if (entityKey != 0 && _keyToEnemy.TryGetValue(entityKey, out existing) && existing != null && existing.activeInHierarchy)
+            {
+                TeleportObject(existing, posX, posY);
+                _enemyLastHostSeenTime[existing] = Time.realtimeSinceStartup;
+                return;
+            }
+
+            PlayerData ownerPd = Singleton<SystemPlayers>.HasInstance() ? SystemPlayers.GetPlayer(ownerSlot) : null;
+            GameObject prefab = ownerPd != null ? ownerPd.GetFodderPrefab() : null;
+            if (prefab == null)
+            {
+                int ignoredIdx;
+                prefab = ResolveMonsterPrefab(ownerPd, StripCloneSuffix(prefabName), out ignoredIdx);
+            }
+            if (prefab == null)
+            {
+                CrawlOnlinePlugin.Log.LogWarning("[WorldSync] Could not resolve fodder prefab '" + prefabName + "' for P" + (ownerSlot + 1));
+                return;
+            }
+
+            _applyingHostAuth = true;
+            try
+            {
+                GameObject obj = prefab.Spawn(new Vector3(posX, posY, 0f), Quaternion.identity);
+                if (obj == null) return;
+                Player plr = obj.GetComponent<Player>();
+                if (plr != null)
+                {
+                    plr.InitAsAI(ownerPd != null ? ownerPd.GameObject : null);
+                }
+                if (entityKey != 0)
+                {
+                    _keyToEnemy[entityKey] = obj;
+                    _enemyToKey[obj] = entityKey;
+                }
+                _enemyLastHostSeenTime[obj] = Time.realtimeSinceStartup;
+
+                if (ownerPd != null)
+                {
+                    ownerPd.OnFodderSpawned();
+                    if (ownerPd.GameObject != null && MiGhostDespawnFodderIndicator != null)
+                    {
+                        Ghost g = ownerPd.GameObject.GetComponent<Ghost>();
+                        if (g != null)
+                        {
+                            List<exSprite> indicators = g.GetFodderIndicators();
+                            if (indicators != null && indicators.Count > 0)
+                            {
+                                MiGhostDespawnFodderIndicator.Invoke(g, new object[] { 0 });
+                            }
+                        }
+                    }
+                }
+
+                Room curRoom = SystemLevel.GetCurrentRoom();
+                if (curRoom != null && curRoom.IsPointInRoom(new Vector2(posX, posY)))
+                {
+                    curRoom.CloseDoors(false);
+                }
+                CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Spawned host-authoritative fodder '" + StripCloneSuffix(prefab.name) + "' key=" + entityKey + " for P" + (ownerSlot + 1));
+            }
+            finally
+            {
+                _applyingHostAuth = false;
+            }
+        }
+
+        private GameObject SpawnMissingAiEnemy(int entityKey, string prefabName, float posX, float posY)
+        {
+            if (!Singleton<SystemLevel>.HasInstance()) return null;
+            string targetName = StripCloneSuffix(prefabName);
+            if (string.IsNullOrEmpty(targetName)) return null;
+
+            int ignoredIdx;
+            GameObject prefab = ResolveMonsterPrefab(null, targetName, out ignoredIdx);
+            if (prefab == null) return null;
+
+            _applyingHostAuth = true;
+            try
+            {
+                GameObject obj = prefab.Spawn(new Vector3(posX, posY, 0f), Quaternion.identity);
+                if (obj == null) return null;
+                Player plr = obj.GetComponent<Player>();
+                if (plr != null)
+                {
+                    plr.InitAsAI(null);
+                }
+                _keyToEnemy[entityKey] = obj;
+                _enemyToKey[obj] = entityKey;
+                _enemyLastHostSeenTime[obj] = Time.realtimeSinceStartup;
+                CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Spawned missing AI entity '" + targetName + "' key=" + entityKey + " from host snapshot.");
+                return obj;
+            }
+            finally
+            {
+                _applyingHostAuth = false;
+            }
+        }
+
         private static GameObject ResolveMonsterPrefab(PlayerData pd, string targetName, out int monsterIdx)
         {
             monsterIdx = -1;
@@ -938,13 +1248,12 @@ namespace CrawlOnline.Sync
             if (distSq > snapDist * snapDist)
             {
                 _reconErrors.Remove(go);
-                Vector3 next = new Vector3(targetX, targetY, cur.z);
-                go.transform.position = next;
-                Rigidbody rb = go.GetComponent<Rigidbody>();
-                if (rb != null && !rb.isKinematic)
+                Player p = go.GetComponent<Player>();
+                if (p != null && p.GetPlayerData() != null)
                 {
-                    rb.MovePosition(next);
+                    ReleasePlayerFromTrapsIfFar(p.GetPlayerData(), targetX, targetY);
                 }
+                TeleportObject(go, targetX, targetY);
                 return;
             }
 
@@ -953,6 +1262,71 @@ namespace CrawlOnline.Sync
             re.ErrY = dy;
             re.Rate = rate;
             _reconErrors[go] = re;
+        }
+
+        private static void TeleportObject(GameObject go, float targetX, float targetY)
+        {
+            if (go == null) return;
+            Vector3 cur = go.transform.position;
+            Vector3 next = new Vector3(targetX, targetY, cur.z);
+            go.transform.position = next;
+            Rigidbody rb = go.GetComponent<Rigidbody>();
+            if (rb != null)
+            {
+                rb.position = next;
+                if (!rb.isKinematic)
+                {
+                    rb.velocity = Vector3.zero;
+                }
+            }
+        }
+
+        private static void ReleasePlayerFromTrapsIfFar(PlayerData pd, float targetX, float targetY)
+        {
+            if (pd == null) return;
+            const float maxDistSq = 64f * 64f;
+
+            if (FiPropTrapInside != null && FiPropTrapData != null && MiPropTrapRelease != null)
+            {
+                PropTrap[] traps = UnityEngine.Object.FindObjectsOfType<PropTrap>();
+                for (int i = 0; i < traps.Length; i++)
+                {
+                    PropTrap trap = traps[i];
+                    if (trap == null) continue;
+                    bool inside = (bool)FiPropTrapInside.GetValue(trap);
+                    if (!inside) continue;
+                    PlayerData holder = FiPropTrapData.GetValue(trap) as PlayerData;
+                    if (holder != pd) continue;
+                    float dx = trap.transform.position.x - targetX;
+                    float dy = trap.transform.position.y - targetY;
+                    if (dx * dx + dy * dy > maxDistSq)
+                    {
+                        MiPropTrapRelease.Invoke(trap, null);
+                        CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Released P" + (pd.Id + 1) + " from distant PropTrap.");
+                    }
+                }
+            }
+
+            if (FiPropFodderInside != null && FiPropFodderData != null && MiPropFodderRelease != null)
+            {
+                PropFodder[] fodders = UnityEngine.Object.FindObjectsOfType<PropFodder>();
+                for (int i = 0; i < fodders.Length; i++)
+                {
+                    PropFodder fodder = fodders[i];
+                    if (fodder == null) continue;
+                    bool inside = (bool)FiPropFodderInside.GetValue(fodder);
+                    if (!inside) continue;
+                    PlayerData holder = FiPropFodderData.GetValue(fodder) as PlayerData;
+                    if (holder != pd) continue;
+                    float dx = fodder.transform.position.x - targetX;
+                    float dy = fodder.transform.position.y - targetY;
+                    if (dx * dx + dy * dy > maxDistSq)
+                    {
+                        MiPropFodderRelease.Invoke(fodder, null);
+                        CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Released P" + (pd.Id + 1) + " from distant PropFodder.");
+                    }
+                }
+            }
         }
 
         private void ApplySmoothReconciliation(float dt)

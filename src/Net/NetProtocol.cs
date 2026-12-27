@@ -5,9 +5,9 @@ namespace CrawlOnline.Net
 {
     public static class NetConstants
     {
-        public const string MOD_VERSION = "0.2.1";
+        public const string MOD_VERSION = "0.2.2";
         public const uint PROTOCOL_MAGIC = 0x4352574Cu; // "CRWL"
-        public const ushort PROTOCOL_VERSION = 6;
+        public const ushort PROTOCOL_VERSION = 7;
         public const int MAX_PLAYERS = 4;
         public const int CHANNEL_RELIABLE = 0;
         public const int CHANNEL_UNRELIABLE = 1;
@@ -43,6 +43,7 @@ namespace CrawlOnline.Net
         S2C_PauseState = 35,
         S2C_SpawnMonster = 36,
         S2C_EvolveSync = 37,
+        S2C_SpawnFodder = 38,
         // Diagnostics
         Ping = 40,
         Pong = 41
@@ -897,6 +898,27 @@ namespace CrawlOnline.Net
                 arr[i] = EvolvePlayerSync.Read(r);
             }
             return arr;
+        }
+
+        public static byte[] WriteSpawnFodder(byte ownerSlot, int entityKey, string prefabName, float posX, float posY)
+        {
+            NetWriter w;
+            BuildHeader(PacketType.S2C_SpawnFodder, out w, 64);
+            w.WriteByte(ownerSlot);
+            w.WriteInt(entityKey);
+            w.WriteString(prefabName ?? string.Empty);
+            w.WriteFloat(posX);
+            w.WriteFloat(posY);
+            return w.ToArray();
+        }
+
+        public static void ReadSpawnFodder(NetReader r, out byte ownerSlot, out int entityKey, out string prefabName, out float posX, out float posY)
+        {
+            ownerSlot = r.ReadByte();
+            entityKey = r.ReadInt();
+            prefabName = r.ReadString();
+            posX = r.ReadFloat();
+            posY = r.ReadFloat();
         }
 
         public static byte[] WritePing(uint seq, float senderTime)

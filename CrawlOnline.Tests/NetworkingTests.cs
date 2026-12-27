@@ -531,6 +531,23 @@ namespace CrawlOnline.Tests
             Assert.Equal((byte)1, rx[1].SlotIndex);
         }
 
+        [Fact]
+        public void NetProtocol_SpawnFodder_RoundTrip()
+        {
+            byte[] pkt = NetProtocol.WriteSpawnFodder(3, 42, "SlimeFodder", -12.5f, 88.25f);
+            PacketType t; NetReader r;
+            Assert.True(NetProtocol.TryReadHeader(pkt, 0, pkt.Length, out t, out r));
+            Assert.Equal(PacketType.S2C_SpawnFodder, t);
+
+            byte ownerSlot; int entityKey; string prefab; float px; float py;
+            NetProtocol.ReadSpawnFodder(r, out ownerSlot, out entityKey, out prefab, out px, out py);
+            Assert.Equal((byte)3, ownerSlot);
+            Assert.Equal(42, entityKey);
+            Assert.Equal("SlimeFodder", prefab);
+            Assert.Equal(-12.5f, px, 3);
+            Assert.Equal(88.25f, py, 3);
+        }
+
         private static void PumpUntil(Func<bool> condition, int timeoutMs, params UdpLocalTransport[] nodes)
         {
             Stopwatch sw = Stopwatch.StartNew();

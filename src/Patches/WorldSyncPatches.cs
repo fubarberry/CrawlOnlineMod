@@ -202,6 +202,47 @@ namespace CrawlOnline.Patches
         }
     }
 
+    [HarmonyPatch(typeof(Ghost), "SpawnFodder", new Type[0])]
+    public static class GhostSpawnFodderPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ref bool __result)
+        {
+            OnlineManager mgr = OnlineManager.Instance;
+            if (mgr != null && mgr.Session.State == SessionState.InGame && mgr.Session.IsClient && !mgr.WorldSync.ApplyingHostAuth)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(SystemLevel), "SpawnFodder", new Type[] { typeof(Player), typeof(Vector2) })]
+    public static class SystemLevelSpawnFodderPatch
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ref bool __result)
+        {
+            OnlineManager mgr = OnlineManager.Instance;
+            if (mgr != null && mgr.Session.State == SessionState.InGame && mgr.Session.IsClient && !mgr.WorldSync.ApplyingHostAuth)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(Player fromPlayer, Vector2 position, bool __result)
+        {
+            OnlineManager mgr = OnlineManager.Instance;
+            if (mgr == null || mgr.Session.State != SessionState.InGame || !mgr.Session.IsHost) return;
+            if (!__result || fromPlayer == null) return;
+            mgr.WorldSync.OnHostFodderSpawned(fromPlayer.GetPlayerData(), position);
+        }
+    }
+
     [HarmonyPatch(typeof(Ghost), "OnDisable", new Type[0])]
     public static class GhostOnDisableCleanupPatch
     {
