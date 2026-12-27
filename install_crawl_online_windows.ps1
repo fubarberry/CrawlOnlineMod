@@ -135,14 +135,36 @@ if ($Uninstall) {
 # Resolve latest commit SHA via GitHub API to avoid raw CDN cache staleness
 $CommitSha = $null
 try {
-    $apiUrl = "https://api.github.com/repos/$Repo/commits/$Branch"
-    $resp = Invoke-WebRequest -Uri $apiUrl -UseBasicParsing -Headers @{ "User-Agent" = "CrawlOnlineInstaller"; "Accept" = "application/vnd.github.sha" } -ErrorAction Stop
-    $candidateSha = ([string]$resp.Content).Trim()
-    if ($candidateSha -match '^[0-9a-f]{40}$') {
-        $CommitSha = $candidateSha
+    # Primary: compact JSON ref endpoint (~285 bytes) works identically on PowerShell 5.1 and 7+
+    $refUrl = "https://api.github.com/repos/$Repo/git/ref/heads/$Branch"
+    $refResp = Invoke-RestMethod -Uri $refUrl -Headers @{ "User-Agent" = "CrawlOnlineInstaller"; "Accept" = "application/vnd.github.v3+json" } -ErrorAction Stop
+    if ($refResp -and $refResp.object -and $refResp.object.sha) {
+        $candidateSha = ([string]$refResp.object.sha).Trim()
+        if ($candidateSha -match '^[0-9a-f]{40}$') {
+            $CommitSha = $candidateSha
+        }
     }
 } catch {
     $CommitSha = $null
+}
+
+if (-not $CommitSha) {
+    try {
+        # Fallback for non-branch refs (e.g. tags): decode byte[] returned by PS 5.1 for application/vnd.github.sha
+        $apiUrl = "https://api.github.com/repos/$Repo/commits/$Branch"
+        $resp = Invoke-WebRequest -Uri $apiUrl -UseBasicParsing -Headers @{ "User-Agent" = "CrawlOnlineInstaller"; "Accept" = "application/vnd.github.sha" } -ErrorAction Stop
+        $rawContent = $resp.Content
+        if ($rawContent -is [byte[]]) {
+            $candidateSha = [System.Text.Encoding]::UTF8.GetString($rawContent).Trim()
+        } else {
+            $candidateSha = ([string]$rawContent).Trim()
+        }
+        if ($candidateSha -match '^[0-9a-f]{40}$') {
+            $CommitSha = $candidateSha
+        }
+    } catch {
+        $CommitSha = $null
+    }
 }
 
 if ($CommitSha) {

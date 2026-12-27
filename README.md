@@ -11,20 +11,20 @@ No GitHub Releases required — both installers download the latest `prebuilt/` 
 ### Windows (`Crawl.exe` is 32-bit x86)
 - **PowerShell one-liner** (recommended):
   ```powershell
-  irm https://raw.githubusercontent.com/fubarberry/CrawlOnlineMod/main/install.ps1 | iex
+  irm https://raw.githubusercontent.com/fubarberry/CrawlOnlineMod/main/install_crawl_online_windows.ps1 | iex
   ```
-- **Or double-click installer**: download [`install_windows.bat`](install_windows.bat) and run it.
+- **Or double-click installer**: download [`install_crawl_online_windows.bat`](install_crawl_online_windows.bat) and run it.
 - Just click **Play** in Steam (**no launch options needed on Windows**).
 - Press **F9** in-game to show/hide the Crawl Online window.
 
-Optional flags (when running `install.ps1` directly): `-GameDir "D:\Steam\steamapps\common\Crawl"`, `-Branch main`, `-ForceBepInEx`, `-Uninstall`.
+Optional flags (when running `install_crawl_online_windows.ps1` directly): `-GameDir "D:\Steam\steamapps\common\Crawl"`, `-Branch main`, `-ForceBepInEx`, `-Uninstall`.
 
 ### Linux / Proton / Steam Deck
 Supports **both Native Linux (`x86_64`) and Windows / Proton (`Crawl.exe`)** Steam builds — the installer automatically detects which build is installed and installs the matching BepInEx loader.
 
 - **One-liner**:
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/fubarberry/CrawlOnlineMod/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/fubarberry/CrawlOnlineMod/main/install_crawl_online_linux.sh | bash
   ```
 - **First-time Steam setup**: right-click **Crawl → Properties → Launch Options** and set:
   - **Native Linux (`Crawl.x86_64`)**:
@@ -37,7 +37,7 @@ Supports **both Native Linux (`x86_64`) and Windows / Proton (`Crawl.exe`)** Ste
     ```
 - Launch Crawl through Steam (required for Steam Lobbies & Friends List invites), then press **F9**.
 
-Optional flags (pass via `bash -s -- ...` or `./install.sh ...`): `--game-dir /path/to/Crawl`, `--platform auto|linux|proton` (or `--linux` / `--proton`), `--branch main`, `--force-bepinex`, `--uninstall`.
+Optional flags (pass via `bash -s -- ...` or `./install_crawl_online_linux.sh ...`): `--game-dir /path/to/Crawl`, `--platform auto|linux|proton` (or `--linux` / `--proton`), `--branch main`, `--force-bepinex`, `--uninstall`.
 
 ## Release Packages (`dist/`)
 

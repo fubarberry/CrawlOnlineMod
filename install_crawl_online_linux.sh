@@ -20,9 +20,9 @@ Supports both Native Linux (Crawl.x86_64) and Windows / Proton (Crawl.exe)
 Steam builds (including Steam Deck), detecting which build is installed.
 
 Usage:
-  ./install.sh [options] [game-dir]
-  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash -s -- --game-dir /path/to/Crawl
+  ./install_crawl_online_linux.sh [options] [game-dir]
+  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install_crawl_online_linux.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install_crawl_online_linux.sh | bash -s -- --game-dir /path/to/Crawl
 
 Options:
   --game-dir <path>           Path to your Crawl Steam installation directory
