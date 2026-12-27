@@ -14,7 +14,8 @@ namespace CrawlOnline.UI
     {
         private OnlineManager _manager;
         private bool _windowVisible = true;
-        private Rect _windowRect = new Rect(24, 24, 420, 520);
+        private Rect _windowRect = new Rect(24, 24, 460, 620);
+        private Vector2 _mainScroll = Vector2.zero;
         private bool _showLocalSection;
         private bool _showFriendsList = true;
         private string _joinLobbyIdText = string.Empty;
@@ -123,6 +124,8 @@ namespace CrawlOnline.UI
                 }
 
                 // Clamp window inside screen bounds
+                _windowRect.width = Mathf.Min(460f, Mathf.Max(340f, Screen.width - 32f));
+                _windowRect.height = Mathf.Min(620f, Mathf.Max(360f, Screen.height - 32f));
                 _windowRect.x = Mathf.Clamp(_windowRect.x, 0, Mathf.Max(0, Screen.width - _windowRect.width));
                 _windowRect.y = Mathf.Clamp(_windowRect.y, 0, Mathf.Max(0, Screen.height - _windowRect.height));
 
@@ -201,6 +204,7 @@ namespace CrawlOnline.UI
 
             GUILayout.Space(6);
 
+            _mainScroll = GUILayout.BeginScrollView(_mainScroll, GUILayout.ExpandHeight(true));
             if (!s.IsInLobbyOrGame)
             {
                 DrawOfflinePanel(steamReady);
@@ -209,8 +213,8 @@ namespace CrawlOnline.UI
             {
                 DrawLobbyPanel(s, t);
             }
+            GUILayout.EndScrollView();
 
-            GUILayout.FlexibleSpace();
             bool pred = CrawlOnlinePlugin.ClientLocalPrediction.Value;
             bool nextPred = GUILayout.Toggle(pred, "Low-latency input prediction (non-host)");
             if (nextPred != pred)
@@ -410,7 +414,7 @@ namespace CrawlOnline.UI
                     }
                     GUILayout.EndHorizontal();
 
-                    _friendsScroll = GUILayout.BeginScrollView(_friendsScroll, GUILayout.Height(110));
+                    _friendsScroll = GUILayout.BeginScrollView(_friendsScroll, GUILayout.Height(100));
                     if (_cachedFriends.Count == 0)
                     {
                         GUILayout.Label("No online Steam friends found.", _statusStyle);
