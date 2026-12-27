@@ -89,6 +89,7 @@ namespace CrawlOnline.Sync
         private static readonly FieldInfo FiMgActionOnFirstRoom = AccessTools.Field(typeof(MapGenerator), "m_actionOnFirstRoomFinished");
         private static readonly FieldInfo FiRoomStairs = AccessTools.Field(typeof(Room), "m_stairs");
         private static readonly FieldInfo FiRoomDoorLocks = AccessTools.Field(typeof(Room), "m_doorLocks");
+        private static readonly FieldInfo FiRoomHasLockedDoors = AccessTools.Field(typeof(Room), "m_hasLockedDoors");
         private static readonly FieldInfo FiBreakableLocked = AccessTools.Field(typeof(PropDoorLockBreakable), "m_locked");
         private static readonly FieldInfo FiPlateLocked = AccessTools.Field(typeof(PropDoorLockPlate), "m_locked");
         private static readonly FieldInfo FiActionableLocked = AccessTools.Field(typeof(PropDoorLockActionable), "m_locked");
@@ -237,12 +238,14 @@ namespace CrawlOnline.Sync
             if (curRoom != null)
             {
                 bool curLocked = curRoom.GetDoorsLocked();
-                if (curRoom == _lastTrackedRoom && _lastRoomDoorsLocked && !curLocked)
+                bool hasLockedDoors = FiRoomHasLockedDoors != null && (bool)FiRoomHasLockedDoors.GetValue(curRoom);
+                bool armedLocked = curLocked && hasLockedDoors;
+                if (curRoom == _lastTrackedRoom && _lastRoomDoorsLocked && !curLocked && hasLockedDoors)
                 {
                     BroadcastRoomState(curRoom, false);
                 }
                 _lastTrackedRoom = curRoom;
-                _lastRoomDoorsLocked = curLocked;
+                _lastRoomDoorsLocked = armedLocked;
             }
 
             float now = Time.realtimeSinceStartup;

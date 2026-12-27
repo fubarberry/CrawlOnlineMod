@@ -276,18 +276,6 @@ namespace CrawlOnline.Patches
         }
     }
 
-    [HarmonyPatch(typeof(SystemLevel), "OnHeroTouchedRoom", new Type[] { typeof(Room) })]
-    public static class SystemLevelOnHeroTouchedRoomPatch
-    {
-        [HarmonyPostfix]
-        public static void Postfix(Room room)
-        {
-            OnlineManager mgr = OnlineManager.Instance;
-            if (mgr == null || !mgr.Session.IsHost || mgr.Session.State != SessionState.InGame) return;
-            mgr.WorldSync.BroadcastRoomState(room, false);
-        }
-    }
-
     [HarmonyPatch(typeof(SystemLevel), "OnEncounterEnded", new Type[0])]
     public static class SystemLevelOnEncounterEndedPatch
     {
