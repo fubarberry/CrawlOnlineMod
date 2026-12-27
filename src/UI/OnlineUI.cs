@@ -477,6 +477,30 @@ namespace CrawlOnline.UI
             }
             GUILayout.EndVertical();
 
+            GUILayout.Space(4);
+            GUILayout.BeginVertical(_boxStyle);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Bot Difficulty:", _badgeStyle, GUILayout.Width(96));
+            if (s.IsHost)
+            {
+                if (GUILayout.Button("<", GUILayout.Width(28), GUILayout.Height(20)))
+                {
+                    s.SetBotDifficulty(BotDifficultyTuning.Step(s.BotDifficulty, -1));
+                }
+                GUILayout.Label(BotDifficultyTuning.GetDisplayName(s.BotDifficulty), _statusStyle);
+                if (GUILayout.Button(">", GUILayout.Width(28), GUILayout.Height(20)))
+                {
+                    s.SetBotDifficulty(BotDifficultyTuning.Step(s.BotDifficulty, 1));
+                }
+            }
+            else
+            {
+                GUILayout.Label(BotDifficultyTuning.GetDisplayName(s.BotDifficulty) + " (Host)", _statusStyle);
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.Label(BotDifficultyTuning.GetSummary(s.BotDifficulty) + " — also applies to disconnect bots", _statusStyle);
+            GUILayout.EndVertical();
+
             GUILayout.Space(6);
             GUILayout.BeginHorizontal();
             if (!s.IsInGameOrLoading)

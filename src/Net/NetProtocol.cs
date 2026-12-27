@@ -5,9 +5,9 @@ namespace CrawlOnline.Net
 {
     public static class NetConstants
     {
-        public const string MOD_VERSION = "0.2.2";
+        public const string MOD_VERSION = "0.2.3";
         public const uint PROTOCOL_MAGIC = 0x4352574Cu; // "CRWL"
-        public const ushort PROTOCOL_VERSION = 7;
+        public const ushort PROTOCOL_VERSION = 8;
         public const int MAX_PLAYERS = 4;
         public const int CHANNEL_RELIABLE = 0;
         public const int CHANNEL_UNRELIABLE = 1;
@@ -15,6 +15,115 @@ namespace CrawlOnline.Net
         public const int MAX_INPUT_REDUNDANCY = 5;
         public const int MAX_HOST_INPUT_REDUNDANCY = 4;
         public const int MAX_SNAPSHOT_ENEMIES = 16;
+    }
+
+    public enum BotDifficulty : byte
+    {
+        VeryEasy = 0,
+        Easy = 1,
+        Medium = 2,
+        Normal = 3,
+        Hard = 4
+    }
+
+    public static class BotDifficultyTuning
+    {
+        public const int PresetCount = 5;
+
+        public static BotDifficulty Clamp(byte raw)
+        {
+            if (raw < PresetCount) return (BotDifficulty)raw;
+            return BotDifficulty.Easy;
+        }
+
+        public static BotDifficulty Step(BotDifficulty current, int delta)
+        {
+            int next = ((int)current + delta) % PresetCount;
+            if (next < 0) next += PresetCount;
+            return (BotDifficulty)next;
+        }
+
+        public static string GetDisplayName(BotDifficulty d)
+        {
+            switch (d)
+            {
+                case BotDifficulty.VeryEasy: return "Very Easy";
+                case BotDifficulty.Easy: return "Easy";
+                case BotDifficulty.Medium: return "Medium";
+                case BotDifficulty.Normal: return "Normal (Vanilla)";
+                case BotDifficulty.Hard: return "Hard";
+                default: return "Easy";
+            }
+        }
+
+        public static float GetDamageDealtMultiplier(BotDifficulty d)
+        {
+            switch (d)
+            {
+                case BotDifficulty.VeryEasy: return 0.50f;
+                case BotDifficulty.Easy: return 0.65f;
+                case BotDifficulty.Medium: return 0.80f;
+                case BotDifficulty.Normal: return 1.00f;
+                case BotDifficulty.Hard: return 1.10f;
+                default: return 0.65f;
+            }
+        }
+
+        public static float GetDamageTakenMultiplier(BotDifficulty d)
+        {
+            switch (d)
+            {
+                case BotDifficulty.VeryEasy: return 1.50f;
+                case BotDifficulty.Easy: return 1.30f;
+                case BotDifficulty.Medium: return 1.15f;
+                case BotDifficulty.Normal: return 1.00f;
+                case BotDifficulty.Hard: return 0.90f;
+                default: return 1.30f;
+            }
+        }
+
+        public static float GetMoveSpeedMultiplier(BotDifficulty d)
+        {
+            switch (d)
+            {
+                case BotDifficulty.VeryEasy: return 0.82f;
+                case BotDifficulty.Easy: return 0.88f;
+                case BotDifficulty.Medium: return 0.94f;
+                case BotDifficulty.Normal: return 1.00f;
+                case BotDifficulty.Hard: return 1.00f;
+                default: return 0.88f;
+            }
+        }
+
+        public static int GetCrawlNativeLevel(BotDifficulty d)
+        {
+            switch (d)
+            {
+                case BotDifficulty.VeryEasy:
+                case BotDifficulty.Easy:
+                    return 0; // SystemBot.eDifficulty.Easy
+                case BotDifficulty.Medium:
+                case BotDifficulty.Normal:
+                    return 1; // SystemBot.eDifficulty.Normal
+                case BotDifficulty.Hard:
+                    return 2; // SystemBot.eDifficulty.Hard
+                default:
+                    return 0;
+            }
+        }
+
+        public static string GetSummary(BotDifficulty d)
+        {
+            switch (d)
+            {
+                case BotDifficulty.VeryEasy: return "50% dmg dealt · 150% dmg taken · 82% speed";
+                case BotDifficulty.Easy: return "65% dmg dealt · 130% dmg taken · 88% speed";
+                case BotDifficulty.Medium: return "80% dmg dealt · 115% dmg taken · 94% speed";
+                case BotDifficulty.Normal: return "100% dmg · 100% taken · 100% speed (Vanilla)";
+                case BotDifficulty.Hard: return "110% dmg dealt · 90% dmg taken · 100% speed";
+                default: return "65% dmg dealt · 130% dmg taken · 88% speed";
+            }
+        }
     }
 
     public enum PacketType : byte
@@ -488,11 +597,12 @@ namespace CrawlOnline.Net
             sessionSeed = r.ReadInt();
         }
 
-        public static byte[] WriteRoster(RosterSlotData[] slots, bool inGame)
+        public static byte[] WriteRoster(RosterSlotData[] slots, bool inGame, BotDifficulty botDifficulty)
         {
             NetWriter w;
             BuildHeader(PacketType.S2C_LobbyRoster, out w, 256);
             w.WriteBool(inGame);
+            w.WriteByte((byte)botDifficulty);
             byte count = slots != null ? (byte)Math.Min(slots.Length, NetConstants.MAX_PLAYERS) : (byte)0;
             w.WriteByte(count);
             for (int i = 0; i < count; i++)
@@ -502,9 +612,10 @@ namespace CrawlOnline.Net
             return w.ToArray();
         }
 
-        public static void ReadRoster(NetReader r, out RosterSlotData[] slots, out bool inGame)
+        public static void ReadRoster(NetReader r, out RosterSlotData[] slots, out bool inGame, out BotDifficulty botDifficulty)
         {
             inGame = r.ReadBool();
+            botDifficulty = BotDifficultyTuning.Clamp(r.ReadByte());
             byte count = r.ReadByte();
             if (count > NetConstants.MAX_PLAYERS) count = NetConstants.MAX_PLAYERS;
             slots = new RosterSlotData[count];
@@ -527,12 +638,13 @@ namespace CrawlOnline.Net
             return r.ReadBool();
         }
 
-        public static byte[] WriteStartMatch(int masterSeed, RosterSlotData[] slots, string startScene)
+        public static byte[] WriteStartMatch(int masterSeed, RosterSlotData[] slots, string startScene, BotDifficulty botDifficulty)
         {
             NetWriter w;
             BuildHeader(PacketType.S2C_StartMatch, out w, 256);
             w.WriteInt(masterSeed);
             w.WriteString(startScene ?? "SceneGame");
+            w.WriteByte((byte)botDifficulty);
             byte count = slots != null ? (byte)Math.Min(slots.Length, NetConstants.MAX_PLAYERS) : (byte)0;
             w.WriteByte(count);
             for (int i = 0; i < count; i++)
@@ -542,10 +654,11 @@ namespace CrawlOnline.Net
             return w.ToArray();
         }
 
-        public static void ReadStartMatch(NetReader r, out int masterSeed, out string startScene, out RosterSlotData[] slots)
+        public static void ReadStartMatch(NetReader r, out int masterSeed, out string startScene, out RosterSlotData[] slots, out BotDifficulty botDifficulty)
         {
             masterSeed = r.ReadInt();
             startScene = r.ReadString();
+            botDifficulty = BotDifficultyTuning.Clamp(r.ReadByte());
             byte count = r.ReadByte();
             if (count > NetConstants.MAX_PLAYERS) count = NetConstants.MAX_PLAYERS;
             slots = new RosterSlotData[count];

@@ -75,19 +75,54 @@ namespace CrawlOnline.Tests
             slots[2] = new RosterSlotData { SlotIndex = 2, PeerId = 0, DisplayName = "BOT 3", Occupied = true, IsBot = true, IsReady = true };
             slots[3] = new RosterSlotData { SlotIndex = 3 };
 
-            byte[] start = NetProtocol.WriteStartMatch(777, slots, "SceneGame");
+            byte[] roster = NetProtocol.WriteRoster(slots, true, BotDifficulty.VeryEasy);
+            Assert.True(NetProtocol.TryReadHeader(roster, 0, roster.Length, out t, out r));
+            Assert.Equal(PacketType.S2C_LobbyRoster, t);
+            RosterSlotData[] rosterSlots; bool rInGame; BotDifficulty rRosterDiff;
+            NetProtocol.ReadRoster(r, out rosterSlots, out rInGame, out rRosterDiff);
+            Assert.True(rInGame);
+            Assert.Equal(BotDifficulty.VeryEasy, rRosterDiff);
+            Assert.Equal(4, rosterSlots.Length);
+            Assert.Equal("Bob", rosterSlots[1].DisplayName);
+            Assert.True(rosterSlots[2].IsBot);
+
+            byte[] start = NetProtocol.WriteStartMatch(777, slots, "SceneGame", BotDifficulty.Medium);
             Assert.True(NetProtocol.TryReadHeader(start, 0, start.Length, out t, out r));
             Assert.Equal(PacketType.S2C_StartMatch, t);
-            int rSeed; string rScene; RosterSlotData[] rSlots;
-            NetProtocol.ReadStartMatch(r, out rSeed, out rScene, out rSlots);
+            int rSeed; string rScene; RosterSlotData[] rSlots; BotDifficulty rStartDiff;
+            NetProtocol.ReadStartMatch(r, out rSeed, out rScene, out rSlots, out rStartDiff);
             Assert.Equal(777, rSeed);
             Assert.Equal("SceneGame", rScene);
+            Assert.Equal(BotDifficulty.Medium, rStartDiff);
             Assert.Equal(4, rSlots.Length);
             Assert.True(rSlots[0].IsHost);
             Assert.Equal("Bob", rSlots[1].DisplayName);
             Assert.Equal((short)28, rSlots[1].PingMs);
             Assert.True(rSlots[2].IsBot);
             Assert.False(rSlots[3].Occupied);
+        }
+
+        [Fact]
+        public void BotDifficultyTuning_PresetsClampAndStepping_AreValid()
+        {
+            Assert.True(BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.VeryEasy) < BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.Easy));
+            Assert.True(BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.Easy) < BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.Medium));
+            Assert.True(BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.Medium) < BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.Normal));
+            Assert.True(BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.Normal) < BotDifficultyTuning.GetDamageDealtMultiplier(BotDifficulty.Hard));
+
+            Assert.True(BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.VeryEasy) > BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.Easy));
+            Assert.True(BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.Easy) > BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.Medium));
+            Assert.True(BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.Medium) > BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.Normal));
+            Assert.True(BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.Normal) > BotDifficultyTuning.GetDamageTakenMultiplier(BotDifficulty.Hard));
+
+            Assert.True(BotDifficultyTuning.GetMoveSpeedMultiplier(BotDifficulty.VeryEasy) < BotDifficultyTuning.GetMoveSpeedMultiplier(BotDifficulty.Easy));
+            Assert.True(BotDifficultyTuning.GetMoveSpeedMultiplier(BotDifficulty.Easy) < BotDifficultyTuning.GetMoveSpeedMultiplier(BotDifficulty.Medium));
+            Assert.True(BotDifficultyTuning.GetMoveSpeedMultiplier(BotDifficulty.Medium) < BotDifficultyTuning.GetMoveSpeedMultiplier(BotDifficulty.Normal));
+            Assert.Equal(1.0f, BotDifficultyTuning.GetMoveSpeedMultiplier(BotDifficulty.Normal));
+
+            Assert.Equal(BotDifficulty.Easy, BotDifficultyTuning.Clamp(255));
+            Assert.Equal(BotDifficulty.Hard, BotDifficultyTuning.Step(BotDifficulty.VeryEasy, -1));
+            Assert.Equal(BotDifficulty.VeryEasy, BotDifficultyTuning.Step(BotDifficulty.Hard, 1));
         }
 
         [Fact]

@@ -42,6 +42,7 @@ namespace CrawlOnline
 
             Session = new SessionManager();
             Session.LocalPredictionEnabled = CrawlOnlinePlugin.ClientLocalPrediction.Value;
+            Session.BotDifficulty = CrawlOnlinePlugin.BotDifficulty.Value;
             WorldSync = new WorldSyncManager(Session);
             SteamTransport = new SteamTransport();
             UdpTransport = new UdpLocalTransport();

@@ -48,6 +48,7 @@ namespace CrawlOnline.Sync
         private byte _pendingSendButtonsDown;
         private float _inputSendAccum;
         private bool _localPredictionEnabled = true;
+        private BotDifficulty _botDifficulty = BotDifficulty.Easy;
         private string _currentSceneName = "SceneMenuMain";
         private bool _isHostInitiatedSceneLoad;
         private bool _isApplyingHostPause;
@@ -81,6 +82,11 @@ namespace CrawlOnline.Sync
         {
             get { return _localPredictionEnabled; }
             set { _localPredictionEnabled = value; }
+        }
+        public BotDifficulty BotDifficulty
+        {
+            get { return _botDifficulty; }
+            set { _botDifficulty = value; }
         }
         public string CurrentSceneName { get { return _currentSceneName; } }
         public bool IsLocalPredictionActiveNow { get { return _localPredictionEnabled && _currentSceneName == "SceneGame"; } }
@@ -214,6 +220,27 @@ namespace CrawlOnline.Sync
             RaiseChanged();
         }
 
+        public void SetBotDifficulty(BotDifficulty difficulty)
+        {
+            if (!IsHost) return;
+            _botDifficulty = difficulty;
+            if (CrawlOnlinePlugin.BotDifficulty != null)
+            {
+                CrawlOnlinePlugin.BotDifficulty.Value = difficulty;
+            }
+            ApplyBotDifficultyToCrawl();
+            BroadcastRoster();
+            RaiseChanged();
+        }
+
+        public void ApplyBotDifficultyToCrawl()
+        {
+            if (Singleton<SystemBot>.HasInstance())
+            {
+                Singleton<SystemBot>.Get.SetDifficulty((SystemBot.eDifficulty)BotDifficultyTuning.GetCrawlNativeLevel(_botDifficulty));
+            }
+        }
+
         public int GetOccupiedCount()
         {
             int count = 0;
@@ -261,7 +288,7 @@ namespace CrawlOnline.Sync
             ApplyRosterToCrawl();
 
             string startScene = "SceneGame";
-            byte[] pkt = NetProtocol.WriteStartMatch(_masterSeed, _slots, startScene);
+            byte[] pkt = NetProtocol.WriteStartMatch(_masterSeed, _slots, startScene, _botDifficulty);
             _transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_RELIABLE, true);
 
             BeginSceneLoad(startScene, _currentLevelSeed, 1);
@@ -617,7 +644,8 @@ namespace CrawlOnline.Sync
                 }
             }
             sp.OnPlayersConfirmed();
-            CrawlOnlinePlugin.Log.LogInfo("[Session] Applied roster to Crawl (" + GetOccupiedCount() + " active players, seed=" + _masterSeed + ").");
+            ApplyBotDifficultyToCrawl();
+            CrawlOnlinePlugin.Log.LogInfo("[Session] Applied roster to Crawl (" + GetOccupiedCount() + " active players, seed=" + _masterSeed + ", botDiff=" + _botDifficulty + ").");
         }
 
         private void BeginSceneLoad(string sceneName, int rngSeed, int levelIndex)
@@ -744,7 +772,9 @@ namespace CrawlOnline.Sync
                         {
                             RosterSlotData[] remoteSlots;
                             bool inGame;
-                            NetProtocol.ReadRoster(r, out remoteSlots, out inGame);
+                            BotDifficulty remoteBotDifficulty;
+                            NetProtocol.ReadRoster(r, out remoteSlots, out inGame, out remoteBotDifficulty);
+                            _botDifficulty = remoteBotDifficulty;
                             ClearSlots();
                             for (int i = 0; i < remoteSlots.Length && i < NetConstants.MAX_PLAYERS; i++)
                             {
@@ -757,6 +787,21 @@ namespace CrawlOnline.Sync
                             if (inGame && _state == SessionState.InLobby)
                             {
                                 _state = SessionState.InGame;
+                            }
+                            ApplyBotDifficultyToCrawl();
+                            if (_state == SessionState.InGame && Singleton<SystemPlayers>.HasInstance())
+                            {
+                                for (int i = 0; i < NetConstants.MAX_PLAYERS; i++)
+                                {
+                                    if (_slots[i].Occupied && _slots[i].IsBot)
+                                    {
+                                        PlayerData pd = SystemPlayers.GetPlayer(i);
+                                        if (pd != null && !pd.IsBot)
+                                        {
+                                            Singleton<SystemPlayers>.Get.AssignBot(i);
+                                        }
+                                    }
+                                }
                             }
                             RaiseChanged();
                         }
@@ -779,9 +824,10 @@ namespace CrawlOnline.Sync
                     case PacketType.S2C_StartMatch:
                         if (IsClient)
                         {
-                            int seed; string scene; RosterSlotData[] remoteSlots;
-                            NetProtocol.ReadStartMatch(r, out seed, out scene, out remoteSlots);
+                            int seed; string scene; RosterSlotData[] remoteSlots; BotDifficulty remoteBotDifficulty;
+                            NetProtocol.ReadStartMatch(r, out seed, out scene, out remoteSlots, out remoteBotDifficulty);
                             _masterSeed = seed;
+                            _botDifficulty = remoteBotDifficulty;
                             _lastServerInputTick = 0;
                             _serverTick = 0;
                             _inputBuffer.Reset();
@@ -924,6 +970,7 @@ namespace CrawlOnline.Sync
                 return;
             }
             ClearSlots();
+            _botDifficulty = CrawlOnlinePlugin.BotDifficulty != null ? CrawlOnlinePlugin.BotDifficulty.Value : BotDifficulty.Easy;
             _state = SessionState.InLobby;
             _localSlot = 0;
             _slots[0] = new RosterSlotData
@@ -992,6 +1039,7 @@ namespace CrawlOnline.Sync
                     if (Singleton<SystemPlayers>.HasInstance())
                     {
                         Singleton<SystemPlayers>.Get.AssignBot(slot);
+                        ApplyBotDifficultyToCrawl();
                     }
                     SetStatus(displayName + " disconnected — replaced by Bot.");
                 }
@@ -1082,7 +1130,7 @@ namespace CrawlOnline.Sync
         private void BroadcastRoster()
         {
             if (!IsHost) return;
-            byte[] pkt = NetProtocol.WriteRoster(_slots, _state == SessionState.InGame);
+            byte[] pkt = NetProtocol.WriteRoster(_slots, _state == SessionState.InGame, _botDifficulty);
             _transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_RELIABLE, true);
         }
 
@@ -1156,6 +1204,7 @@ namespace CrawlOnline.Sync
                 _hasRttSample[i] = false;
             }
             ClearSlots();
+            _botDifficulty = CrawlOnlinePlugin.BotDifficulty != null ? CrawlOnlinePlugin.BotDifficulty.Value : BotDifficulty.Easy;
             if (OnSceneLoadStarting != null) OnSceneLoadStarting();
             if (wasInGame)
             {

@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using CrawlOnline.Net;
 using CrawlOnline.Sync;
 using HarmonyLib;
 using UnityEngine;
@@ -13,17 +14,42 @@ namespace CrawlOnline.Patches
         {
             public bool PrevDelayDeath;
             public HealthTargetIdentity Target;
+            public bool ModifiedDamage;
+            public float OrigDamageAmount;
         }
 
         private static readonly FieldInfo FiDelayDeath = AccessTools.Field(typeof(Health), "m_delayDeath");
         private static readonly FieldInfo FiDelayedDeathInfo = AccessTools.Field(typeof(Health), "m_delayedDeathInfo");
 
         [HarmonyPrefix]
-        public static void Prefix(Health __instance, out DamagePatchState __state)
+        public static void Prefix(Health __instance, DamageInfo damage, bool hitFriendly, out DamagePatchState __state)
         {
             __state = new DamagePatchState();
             OnlineManager mgr = OnlineManager.Instance;
             if (mgr == null || mgr.Session.State != SessionState.InGame || mgr.WorldSync.ApplyingHostAuth) return;
+
+            if (damage != null && damage.m_amount > 0f)
+            {
+                BotDifficulty diff = mgr.Session.BotDifficulty;
+                float mult = 1f;
+                PlayerData attackerPd = (damage.m_source != null) ? damage.m_source.m_sourcePlayer : null;
+                if (attackerPd != null && attackerPd.IsBot)
+                {
+                    mult *= BotDifficultyTuning.GetDamageDealtMultiplier(diff);
+                }
+                Player victimPlayer = __instance.GetComponent<Player>();
+                PlayerData victimPd = (victimPlayer != null) ? victimPlayer.GetPlayerData() : null;
+                if (victimPd != null && victimPd.IsBot)
+                {
+                    mult *= BotDifficultyTuning.GetDamageTakenMultiplier(diff);
+                }
+                if (!Mathf.Approximately(mult, 1f))
+                {
+                    __state.ModifiedDamage = true;
+                    __state.OrigDamageAmount = damage.m_amount;
+                    damage.m_amount *= mult;
+                }
+            }
 
             if (mgr.Session.IsClient && FiDelayDeath != null)
             {
@@ -39,6 +65,11 @@ namespace CrawlOnline.Patches
         [HarmonyPostfix]
         public static void Postfix(Health __instance, DamageInfo damage, bool hitFriendly, bool __result, DamagePatchState __state)
         {
+            if (__state.ModifiedDamage && !__result && damage != null)
+            {
+                damage.m_amount = __state.OrigDamageAmount;
+            }
+
             OnlineManager mgr = OnlineManager.Instance;
             if (mgr != null && mgr.Session.State == SessionState.InGame && mgr.Session.IsClient && !mgr.WorldSync.ApplyingHostAuth && FiDelayDeath != null)
             {
@@ -340,6 +371,62 @@ namespace CrawlOnline.Patches
             if (mgr == null || !mgr.Session.IsHost || mgr.Session.State != SessionState.InGame) return;
             mgr.WorldSync.BroadcastHeroChanged();
             mgr.WorldSync.BroadcastStatsSync();
+        }
+    }
+
+    [HarmonyPatch(typeof(PlayerMovement), "FixedUpdate", new Type[0])]
+    public static class PlayerMovementBotSpeedPatch
+    {
+        public struct BotSpeedState
+        {
+            public bool Applied;
+            public float SpeedMax;
+            public float Accel;
+            public float Decel;
+            public float Friction;
+        }
+
+        private static readonly FieldInfo FiPlayerData = AccessTools.Field(typeof(PlayerMovement), "m_playerData");
+        private static readonly FieldInfo FiSpeedMaxFinal = AccessTools.Field(typeof(PlayerMovement), "m_speedMaxFinal");
+        private static readonly FieldInfo FiAccelFinal = AccessTools.Field(typeof(PlayerMovement), "m_accelerationFinal");
+        private static readonly FieldInfo FiDecelFinal = AccessTools.Field(typeof(PlayerMovement), "m_decelerationFinal");
+        private static readonly FieldInfo FiFrictionFinal = AccessTools.Field(typeof(PlayerMovement), "m_frictionFinal");
+
+        [HarmonyPrefix]
+        public static void Prefix(PlayerMovement __instance, out BotSpeedState __state)
+        {
+            __state = new BotSpeedState();
+            if (FiPlayerData == null || FiSpeedMaxFinal == null || FiAccelFinal == null || FiDecelFinal == null || FiFrictionFinal == null) return;
+
+            OnlineManager mgr = OnlineManager.Instance;
+            if (mgr == null || mgr.Session.State != SessionState.InGame) return;
+
+            PlayerData pd = FiPlayerData.GetValue(__instance) as PlayerData;
+            if (pd == null || !pd.IsBot) return;
+
+            float mult = BotDifficultyTuning.GetMoveSpeedMultiplier(mgr.Session.BotDifficulty);
+            if (Mathf.Approximately(mult, 1f)) return;
+
+            __state.Applied = true;
+            __state.SpeedMax = (float)FiSpeedMaxFinal.GetValue(__instance);
+            __state.Accel = (float)FiAccelFinal.GetValue(__instance);
+            __state.Decel = (float)FiDecelFinal.GetValue(__instance);
+            __state.Friction = (float)FiFrictionFinal.GetValue(__instance);
+
+            FiSpeedMaxFinal.SetValue(__instance, __state.SpeedMax * mult);
+            FiAccelFinal.SetValue(__instance, __state.Accel * mult);
+            FiDecelFinal.SetValue(__instance, __state.Decel * mult);
+            FiFrictionFinal.SetValue(__instance, __state.Friction * mult);
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(PlayerMovement __instance, BotSpeedState __state)
+        {
+            if (!__state.Applied) return;
+            FiSpeedMaxFinal.SetValue(__instance, __state.SpeedMax);
+            FiAccelFinal.SetValue(__instance, __state.Accel);
+            FiDecelFinal.SetValue(__instance, __state.Decel);
+            FiFrictionFinal.SetValue(__instance, __state.Friction);
         }
     }
 }

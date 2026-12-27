@@ -24,6 +24,7 @@ namespace CrawlOnline
         public static ConfigEntry<bool> ClientLocalPrediction { get; private set; }
         public static ConfigEntry<bool> AutoOpenLobbyOnMainMenu { get; private set; }
         public static ConfigEntry<bool> EnableDebugOverlay { get; private set; }
+        public static ConfigEntry<BotDifficulty> BotDifficulty { get; private set; }
         public static string BuildTag { get; private set; }
 
         private Harmony _harmony;
@@ -40,6 +41,7 @@ namespace CrawlOnline
             ClientLocalPrediction = Config.Bind("Network", "ClientLocalPrediction", true, "Predict local player movement/actions immediately on clients to hide network latency.");
             AutoOpenLobbyOnMainMenu = Config.Bind("General", "AutoOpenLobbyOnMainMenu", true, "Open the online lobby window automatically on launch.");
             EnableDebugOverlay = Config.Bind("Debug", "EnableDebugOverlay", false, "Show extra sync diagnostics.");
+            BotDifficulty = Config.Bind("Gameplay", "BotDifficulty", Net.BotDifficulty.Easy, "Bot difficulty preset for lobby bots and disconnect-takeover bots (Host setting).");
 
             _harmony = new Harmony(PLUGIN_GUID);
             List<Type> patchTypes = new List<Type>();

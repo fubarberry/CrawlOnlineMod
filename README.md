@@ -108,6 +108,7 @@ After first launch, BepInEx creates `BepInEx/config/com.crawl.online.cfg`:
 - `ClientLocalPrediction` (default `true`) — predicts local player movement/actions immediately on non-host clients to hide high latency (toggleable in the F9 menu)
 - `AutoOpenLobbyOnMainMenu` (default `true`)
 - `EnableDebugOverlay` (default `false`)
+- `BotDifficulty` (default `Easy`) — bot stat/AI difficulty preset (`VeryEasy`, `Easy`, `Medium`, `Normal`, `Hard`), selectable in the F9 multiplayer menu and applied to both lobby bots and disconnect-takeover bots
 
 ## Building, Testing & Pushing Updates
 
