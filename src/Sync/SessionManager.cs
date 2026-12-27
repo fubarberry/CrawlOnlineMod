@@ -48,6 +48,7 @@ namespace CrawlOnline.Sync
         private byte _pendingSendButtonsDown;
         private float _inputSendAccum;
         private bool _localPredictionEnabled = true;
+        private string _currentSceneName = "SceneMenuMain";
         private bool _isHostInitiatedSceneLoad;
         private bool _isApplyingHostPause;
         private float _sceneBarrierStartTime;
@@ -81,11 +82,14 @@ namespace CrawlOnline.Sync
             get { return _localPredictionEnabled; }
             set { _localPredictionEnabled = value; }
         }
+        public string CurrentSceneName { get { return _currentSceneName; } }
+        public bool IsLocalPredictionActiveNow { get { return _localPredictionEnabled && _currentSceneName == "SceneGame"; } }
 
         public event Action<PacketType, ulong, NetReader> OnWorldPacket;
         public event Action OnSessionChanged;
-        public event Action<ulong> OnPeerSceneLoaded;
+        public event Action<ulong, string> OnPeerSceneLoaded;
         public event Action OnSceneLoadStarting;
+        public event Action OnPreSceneTransition;
 
         public SessionManager()
         {
@@ -109,7 +113,7 @@ namespace CrawlOnline.Sync
             if (slot < 0 || slot >= NetConstants.MAX_PLAYERS) return new ResolvedInput();
             if (IsClient)
             {
-                if (slot == _localSlot && _localPredictionEnabled)
+                if (slot == _localSlot && IsLocalPredictionActiveNow)
                 {
                     // Drain host echoes so stale edges don't build up if prediction is toggled off later
                     _inputBuffer.ConsumeLatest(slot);
@@ -266,8 +270,11 @@ namespace CrawlOnline.Sync
         public void HostBroadcastSceneLoad(string sceneName, int levelIndex)
         {
             if (!IsHost) return;
+            if (OnPreSceneTransition != null) OnPreSceneTransition();
             int seed = ComputeLevelSeed(_masterSeed, levelIndex ^ StableStringHash(sceneName));
             _currentLevelSeed = seed;
+            ResetInputPacing();
+            if (OnSceneLoadStarting != null) OnSceneLoadStarting();
             byte[] pkt = NetProtocol.WriteLoadScene(sceneName, seed, levelIndex);
             _transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_RELIABLE, true);
             _sceneReadyPeers.Clear();
@@ -289,6 +296,7 @@ namespace CrawlOnline.Sync
         public void OnLocalSceneLoaded(string sceneName)
         {
             if (!IsInGameOrLoading) return;
+            _currentSceneName = sceneName ?? string.Empty;
             CrawlOnlinePlugin.Log.LogInfo("[Session] Scene loaded: " + sceneName + " (seed=" + _currentLevelSeed + ")");
 
             if (sceneName == "SceneMenuMain")
@@ -804,9 +812,9 @@ namespace CrawlOnline.Sync
                     case PacketType.C2S_SceneLoaded:
                         if (IsHost)
                         {
-                            NetProtocol.ReadSceneLoaded(r);
+                            string loadedScene = NetProtocol.ReadSceneLoaded(r);
                             _sceneReadyPeers.Add(senderPeerId);
-                            if (OnPeerSceneLoaded != null) OnPeerSceneLoaded(senderPeerId);
+                            if (OnPeerSceneLoaded != null) OnPeerSceneLoaded(senderPeerId, loadedScene);
                             CheckSceneBarrier();
                         }
                         break;
@@ -1135,6 +1143,7 @@ namespace CrawlOnline.Sync
         {
             bool wasInGame = (_state == SessionState.InGame || _state == SessionState.LoadingScene);
             _state = SessionState.Offline;
+            _currentSceneName = "SceneMenuMain";
             _localSlot = -1;
             _lastServerInputTick = 0;
             _serverTick = 0;

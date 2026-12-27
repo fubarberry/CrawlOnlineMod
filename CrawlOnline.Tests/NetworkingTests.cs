@@ -495,6 +495,42 @@ namespace CrawlOnline.Tests
             return s;
         }
 
+        [Fact]
+        public void NetProtocol_EvolveSync_RoundTrip()
+        {
+            EvolvePlayerSync[] tx = new EvolvePlayerSync[2];
+            tx[0] = new EvolvePlayerSync
+            {
+                SlotIndex = 0,
+                Active = true,
+                StateName = "Menu",
+                MainMenuItem = 4,
+                EvolveMenuItem = -1,
+                Monster0 = "MonsterSkeleton",
+                Monster1 = "MonsterImp",
+                Monster2 = "MonsterBlob"
+            };
+            tx[1] = new EvolvePlayerSync { SlotIndex = 1, Active = false };
+
+            byte[] pkt = NetProtocol.WriteEvolveSync(tx);
+            PacketType t; NetReader r;
+            Assert.True(NetProtocol.TryReadHeader(pkt, 0, pkt.Length, out t, out r));
+            Assert.Equal(PacketType.S2C_EvolveSync, t);
+
+            EvolvePlayerSync[] rx = NetProtocol.ReadEvolveSync(r);
+            Assert.Equal(2, rx.Length);
+            Assert.True(rx[0].Active);
+            Assert.Equal((byte)0, rx[0].SlotIndex);
+            Assert.Equal("Menu", rx[0].StateName);
+            Assert.Equal((short)4, rx[0].MainMenuItem);
+            Assert.Equal((short)-1, rx[0].EvolveMenuItem);
+            Assert.Equal("MonsterSkeleton", rx[0].Monster0);
+            Assert.Equal("MonsterImp", rx[0].Monster1);
+            Assert.Equal("MonsterBlob", rx[0].Monster2);
+            Assert.False(rx[1].Active);
+            Assert.Equal((byte)1, rx[1].SlotIndex);
+        }
+
         private static void PumpUntil(Func<bool> condition, int timeoutMs, params UdpLocalTransport[] nodes)
         {
             Stopwatch sw = Stopwatch.StartNew();

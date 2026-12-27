@@ -54,6 +54,9 @@ namespace CrawlOnline.Sync
         private int _nextEnemyKey = 1;
         private float _lastSnapshotTime;
         private float _lastStatsSyncTime;
+        private float _lastEvolveSyncTime;
+        private MenuEvolve _cachedMenuEvolve;
+        private readonly EvolvePlayerSync[] _evolveSnaps = new EvolvePlayerSync[NetConstants.MAX_PLAYERS];
         private bool _sentMapCheck;
         private string _mapCheckStatus = "Pending";
         private bool _applyingHostAuth;
@@ -93,6 +96,12 @@ namespace CrawlOnline.Sync
         private static readonly FieldInfo FiBreakableLocked = AccessTools.Field(typeof(PropDoorLockBreakable), "m_locked");
         private static readonly FieldInfo FiPlateLocked = AccessTools.Field(typeof(PropDoorLockPlate), "m_locked");
         private static readonly FieldInfo FiActionableLocked = AccessTools.Field(typeof(PropDoorLockActionable), "m_locked");
+        private static readonly FieldInfo FiMenuEvolvePlayers = AccessTools.Field(typeof(MenuEvolve), "m_players");
+        private static readonly FieldInfo FiEvolvePlayerId = AccessTools.Field(typeof(MenuEvolvePlayer), "m_playerId");
+        private static readonly FieldInfo FiEvolvePlayerMenu = AccessTools.Field(typeof(MenuEvolvePlayer), "m_menu");
+        private static readonly FieldInfo FiEvolvePlayerSub = AccessTools.Field(typeof(MenuEvolvePlayer), "m_evolve");
+        private static readonly MethodInfo MiEvolveInitMonsterButtons = AccessTools.Method(typeof(MenuEvolvePlayer), "InitMonsterButtons");
+        private static readonly MethodInfo MiEvolveUpdateWrathText = AccessTools.Method(typeof(MenuEvolvePlayer), "UpdateWrathText");
 
         public bool ApplyingHostAuth { get { return _applyingHostAuth; } }
         public string MapCheckStatus { get { return _mapCheckStatus; } }
@@ -103,6 +112,16 @@ namespace CrawlOnline.Sync
             _session.OnWorldPacket += HandleWorldPacket;
             _session.OnPeerSceneLoaded += HandlePeerSceneLoaded;
             _session.OnSceneLoadStarting += ClearPendingMapState;
+            _session.OnPreSceneTransition += HandlePreSceneTransition;
+        }
+
+        private void HandlePreSceneTransition()
+        {
+            if (_session.IsHost && _session.CurrentSceneName == "SceneMenuEvolve")
+            {
+                BroadcastEvolveSync();
+                BroadcastStatsSync();
+            }
         }
 
         public void ClearPendingMapState()
@@ -124,6 +143,10 @@ namespace CrawlOnline.Sync
             _nextEnemyKey = 1;
             _sentMapCheck = false;
             _clientManualMapReady = false;
+            _lastHostBlueprintPacket = null;
+            _lastHostMapCheckPacket = null;
+            _lastEvolveSyncTime = 0f;
+            _cachedMenuEvolve = null;
             _lastTrackedRoom = null;
             _lastRoomDoorsLocked = false;
             _mapCheckStatus = "Building";
@@ -153,16 +176,24 @@ namespace CrawlOnline.Sync
             }
         }
 
-        private void HandlePeerSceneLoaded(ulong peerId)
+        private void HandlePeerSceneLoaded(ulong peerId, string sceneName)
         {
             if (!_session.IsHost) return;
-            if (_lastHostBlueprintPacket != null)
+            if (sceneName == "SceneGame" && _session.CurrentSceneName == "SceneGame" && _sentMapCheck)
             {
-                _session.Transport.SendToPeer(peerId, _lastHostBlueprintPacket, _lastHostBlueprintPacket.Length, NetConstants.CHANNEL_RELIABLE, true);
+                if (_lastHostBlueprintPacket != null)
+                {
+                    _session.Transport.SendToPeer(peerId, _lastHostBlueprintPacket, _lastHostBlueprintPacket.Length, NetConstants.CHANNEL_RELIABLE, true);
+                }
+                if (_lastHostMapCheckPacket != null)
+                {
+                    _session.Transport.SendToPeer(peerId, _lastHostMapCheckPacket, _lastHostMapCheckPacket.Length, NetConstants.CHANNEL_RELIABLE, true);
+                }
             }
-            if (_lastHostMapCheckPacket != null)
+            else if (sceneName == "SceneMenuEvolve" && _session.CurrentSceneName == "SceneMenuEvolve")
             {
-                _session.Transport.SendToPeer(peerId, _lastHostMapCheckPacket, _lastHostMapCheckPacket.Length, NetConstants.CHANNEL_RELIABLE, true);
+                BroadcastEvolveSync();
+                BroadcastStatsSync();
             }
         }
 
@@ -211,10 +242,27 @@ namespace CrawlOnline.Sync
             }
 
             if (!_session.IsHost) return;
+
+            if (_session.State == SessionState.InGame && Singleton<SystemPlayers>.HasInstance() && _session.CurrentSceneName == "SceneMenuEvolve")
+            {
+                float evolveNow = Time.realtimeSinceStartup;
+                if (evolveNow - _lastEvolveSyncTime >= 0.25f)
+                {
+                    _lastEvolveSyncTime = evolveNow;
+                    BroadcastEvolveSync();
+                }
+                if (evolveNow - _lastStatsSyncTime >= 0.5f)
+                {
+                    _lastStatsSyncTime = evolveNow;
+                    BroadcastStatsSync();
+                }
+                return;
+            }
+
             if (!Singleton<SystemLevel>.HasInstance() || !Singleton<SystemPlayers>.HasInstance()) return;
 
             // Send authoritative map blueprint + layout fingerprint as soon as map generation finishes
-            if (!_sentMapCheck && SystemLevel.MapGenerator != null && SystemLevel.MapGenerator.GetFinished())
+            if (!_sentMapCheck && _session.CurrentSceneName == "SceneGame" && SystemLevel.MapGenerator != null && SystemLevel.MapGenerator.GetFinished())
             {
                 _sentMapCheck = true;
                 MapBlueprintData bp = BuildHostBlueprint();
@@ -222,7 +270,7 @@ namespace CrawlOnline.Sync
                 {
                     _lastHostBlueprintPacket = NetProtocol.WriteMapBlueprint(bp);
                     _session.Transport.Broadcast(_lastHostBlueprintPacket, _lastHostBlueprintPacket.Length, NetConstants.CHANNEL_RELIABLE, true);
-                    CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Broadcast map blueprint: env=" + bp.EnvName + ", rooms=" + bp.Rooms.Length);
+                    CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Broadcast map blueprint: level=" + bp.LevelIndex + ", env=" + bp.EnvName + ", rooms=" + bp.Rooms.Length);
                 }
                 int roomCount;
                 int layoutHash;
@@ -494,6 +542,12 @@ namespace CrawlOnline.Sync
                     {
                         int levelIdx; int hostRooms; int hostHash;
                         NetProtocol.ReadMapCheck(r, out levelIdx, out hostRooms, out hostHash);
+                        int curLevel = Singleton<SystemGame>.HasInstance() ? SystemGame.GetLevel() : 0;
+                        if (levelIdx > 0 && curLevel > 0 && levelIdx != curLevel)
+                        {
+                            CrawlOnlinePlugin.Log.LogWarning("[WorldSync] Ignoring stale S2C_MapCheck for level " + levelIdx + " (local level=" + curLevel + ")");
+                            break;
+                        }
                         if (!Singleton<SystemLevel>.HasInstance() || SystemLevel.MapGenerator == null || !SystemLevel.MapGenerator.GetFinished())
                         {
                             _hasPendingMapCheck = true;
@@ -529,6 +583,13 @@ namespace CrawlOnline.Sync
                         ApplyMonsterSpawn(slot, prefabName, px, py, flip);
                     }
                     break;
+
+                case PacketType.S2C_EvolveSync:
+                    {
+                        EvolvePlayerSync[] evolvePlayers = NetProtocol.ReadEvolveSync(r);
+                        ApplyEvolveSync(evolvePlayers);
+                    }
+                    break;
             }
         }
 
@@ -546,7 +607,7 @@ namespace CrawlOnline.Sync
                 if (pd == null || pd.GameObject == null) continue;
                 if (pd.IsAlive != ps.IsAlive || pd.IsHero != ps.IsHero) continue;
 
-                bool isLocalPred = (ps.SlotIndex == _session.LocalSlot && _session.LocalPredictionEnabled);
+                bool isLocalPred = (ps.SlotIndex == _session.LocalSlot && _session.IsLocalPredictionActiveNow);
                 float lead = isLocalPred
                     ? Mathf.Clamp(rttSec, 0f, MAX_LOCAL_EXTRAP_SEC)
                     : Mathf.Clamp(rttSec * 0.5f, 0f, MAX_REMOTE_EXTRAP_SEC);
@@ -1270,6 +1331,14 @@ namespace CrawlOnline.Sync
             MapGenerator mg = SystemLevel.MapGenerator;
             if (mg.GetFinished()) return;
 
+            int curLevel = Singleton<SystemGame>.HasInstance() ? SystemGame.GetLevel() : 0;
+            if (_pendingBlueprint.LevelIndex > 0 && curLevel > 0 && _pendingBlueprint.LevelIndex != curLevel)
+            {
+                CrawlOnlinePlugin.Log.LogWarning("[WorldSync] Discarding stale map blueprint for level " + _pendingBlueprint.LevelIndex + " (local level=" + curLevel + ")");
+                _pendingBlueprint = null;
+                return;
+            }
+
             MapBlueprintData bp = _pendingBlueprint;
             _pendingBlueprint = null;
             _clientManualMapReady = false;
@@ -1405,7 +1474,7 @@ namespace CrawlOnline.Sync
 
             int validCount = 0;
             for (int i = 0; i < builtRooms.Count; i++) if (builtRooms[i] != null) validCount++;
-            CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Built host blueprint: env=" + env.GetDisplayName() + ", rooms=" + validCount);
+            CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Built host blueprint: level=" + bp.LevelIndex + ", env=" + env.GetDisplayName() + ", rooms=" + validCount);
 
             if (_hasPendingMapCheck)
             {
@@ -1487,6 +1556,195 @@ namespace CrawlOnline.Sync
                 }
             }
             return null;
+        }
+
+        private void BroadcastEvolveSync()
+        {
+            if (!_session.IsHost || !Singleton<SystemPlayers>.HasInstance()) return;
+
+            MenuEvolvePlayer[] mepBySlot = GetMenuEvolvePlayersBySlot();
+            for (int i = 0; i < NetConstants.MAX_PLAYERS; i++)
+            {
+                PlayerData pd = SystemPlayers.GetPlayer(i);
+                if (pd == null || !pd.IsActive || pd.GameData == null)
+                {
+                    _evolveSnaps[i] = new EvolvePlayerSync { SlotIndex = (byte)i, Active = false };
+                    continue;
+                }
+
+                EvolvePlayerSync ep = new EvolvePlayerSync();
+                ep.SlotIndex = (byte)i;
+                ep.Active = true;
+                ep.StateName = string.Empty;
+                ep.MainMenuItem = -1;
+                ep.EvolveMenuItem = -1;
+
+                MenuEvolvePlayer mep = mepBySlot != null ? mepBySlot[i] : null;
+                if (mep != null)
+                {
+                    ep.StateName = mep.GetStateName() ?? string.Empty;
+                    MenuButtonMenu mainMenu = FiEvolvePlayerMenu != null ? FiEvolvePlayerMenu.GetValue(mep) as MenuButtonMenu : null;
+                    if (mainMenu != null)
+                    {
+                        ep.MainMenuItem = (short)mainMenu.GetSelectedId();
+                    }
+                    MenuEvolvePlayerEvolve sub = FiEvolvePlayerSub != null ? FiEvolvePlayerSub.GetValue(mep) as MenuEvolvePlayerEvolve : null;
+                    if (sub != null)
+                    {
+                        MenuButtonMenu subMenu = sub.GetMenu();
+                        if (subMenu != null)
+                        {
+                            ep.EvolveMenuItem = (short)subMenu.GetSelectedId();
+                        }
+                    }
+                }
+
+                PlayerMonsterData[] md = pd.GameData.GetMonsterData();
+                ep.Monster0 = GetMonsterSlotName(md, 0);
+                ep.Monster1 = GetMonsterSlotName(md, 1);
+                ep.Monster2 = GetMonsterSlotName(md, 2);
+                _evolveSnaps[i] = ep;
+            }
+
+            byte[] pkt = NetProtocol.WriteEvolveSync(_evolveSnaps);
+            _session.Transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_RELIABLE, true);
+        }
+
+        private void ApplyEvolveSync(EvolvePlayerSync[] players)
+        {
+            if (players == null || !Singleton<SystemPlayers>.HasInstance()) return;
+
+            MenuEvolvePlayer[] mepBySlot = GetMenuEvolvePlayersBySlot();
+            for (int i = 0; i < players.Length; i++)
+            {
+                EvolvePlayerSync ep = players[i];
+                if (!ep.Active || ep.SlotIndex >= NetConstants.MAX_PLAYERS) continue;
+                PlayerData pd = SystemPlayers.GetPlayer(ep.SlotIndex);
+                if (pd == null || !pd.IsActive || pd.GameData == null) continue;
+
+                // 1. Reconcile evolved monster prefabs
+                bool monsterChanged = false;
+                PlayerMonsterData[] md = pd.GameData.GetMonsterData();
+                if (md != null)
+                {
+                    if (ReconcileMonsterSlot(pd, md, 0, ep.Monster0)) monsterChanged = true;
+                    if (ReconcileMonsterSlot(pd, md, 1, ep.Monster1)) monsterChanged = true;
+                    if (ReconcileMonsterSlot(pd, md, 2, ep.Monster2)) monsterChanged = true;
+                }
+
+                // 2. Reconcile MenuEvolvePlayer state & cursors
+                MenuEvolvePlayer mep = mepBySlot != null ? mepBySlot[ep.SlotIndex] : null;
+                if (mep == null) continue;
+
+                if (monsterChanged)
+                {
+                    if (MiEvolveInitMonsterButtons != null) MiEvolveInitMonsterButtons.Invoke(mep, null);
+                    if (MiEvolveUpdateWrathText != null) MiEvolveUpdateWrathText.Invoke(mep, null);
+                }
+
+                string hostState = ep.StateName ?? string.Empty;
+                string localState = mep.GetStateName() ?? string.Empty;
+                if (string.IsNullOrEmpty(hostState)) continue;
+
+                MenuButtonMenu mainMenu = FiEvolvePlayerMenu != null ? FiEvolvePlayerMenu.GetValue(mep) as MenuButtonMenu : null;
+                MenuEvolvePlayerEvolve sub = FiEvolvePlayerSub != null ? FiEvolvePlayerSub.GetValue(mep) as MenuEvolvePlayerEvolve : null;
+                MenuButtonMenu evolveMenu = sub != null ? sub.GetMenu() : null;
+
+                if (IsEvolveReadyState(localState) && IsEvolveShoppingState(hostState))
+                {
+                    CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Evolve desync fix P" + (ep.SlotIndex + 1) + ": client=" + localState + " host=" + hostState + " -> MenuIn");
+                    mep.SetState("MenuIn");
+                }
+                else if (IsEvolveReadyState(hostState) && (localState == "Menu" || localState == "Evolve"))
+                {
+                    CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Evolve desync fix P" + (ep.SlotIndex + 1) + ": client=" + localState + " host=" + hostState + " -> MenuToReady");
+                    mep.SetState("MenuToReady");
+                }
+                else if (hostState == "Menu" && localState == "Menu")
+                {
+                    if (mainMenu != null && ep.MainMenuItem >= 0 && mainMenu.GetSelectedId() != ep.MainMenuItem)
+                    {
+                        mainMenu.SetSelectedItem(ep.MainMenuItem, false);
+                    }
+                }
+                else if (hostState == "Evolve" && localState == "Menu")
+                {
+                    if (mainMenu != null && ep.MainMenuItem >= 0 && mainMenu.GetSelectedId() != ep.MainMenuItem)
+                    {
+                        mainMenu.SetSelectedItem(ep.MainMenuItem, false);
+                    }
+                    mep.SetState("MenuToEvolve");
+                }
+                else if (hostState == "Menu" && localState == "Evolve")
+                {
+                    mep.SetState("EvolveOutFast");
+                }
+                else if (hostState == "Evolve" && localState == "Evolve")
+                {
+                    if (evolveMenu != null && ep.EvolveMenuItem >= 0 && evolveMenu.GetSelectedId() != ep.EvolveMenuItem)
+                    {
+                        evolveMenu.SetSelectedItem(ep.EvolveMenuItem, false);
+                    }
+                }
+            }
+        }
+
+        private MenuEvolvePlayer[] GetMenuEvolvePlayersBySlot()
+        {
+            if (_cachedMenuEvolve == null)
+            {
+                _cachedMenuEvolve = UnityEngine.Object.FindObjectOfType<MenuEvolve>();
+            }
+            if (_cachedMenuEvolve == null || FiMenuEvolvePlayers == null) return null;
+            MenuEvolvePlayer[] arr = FiMenuEvolvePlayers.GetValue(_cachedMenuEvolve) as MenuEvolvePlayer[];
+            if (arr == null) return null;
+
+            MenuEvolvePlayer[] bySlot = new MenuEvolvePlayer[NetConstants.MAX_PLAYERS];
+            for (int i = 0; i < arr.Length; i++)
+            {
+                MenuEvolvePlayer mep = arr[i];
+                if (mep == null) continue;
+                int pid = FiEvolvePlayerId != null ? (int)FiEvolvePlayerId.GetValue(mep) : i;
+                if (pid >= 0 && pid < NetConstants.MAX_PLAYERS)
+                {
+                    bySlot[pid] = mep;
+                }
+            }
+            return bySlot;
+        }
+
+        private static string GetMonsterSlotName(PlayerMonsterData[] md, int idx)
+        {
+            if (md == null || idx < 0 || idx >= md.Length || md[idx] == null) return string.Empty;
+            GameObject p = md[idx].GetPrefab();
+            return p != null ? StripCloneSuffix(p.name) : string.Empty;
+        }
+
+        private static bool ReconcileMonsterSlot(PlayerData pd, PlayerMonsterData[] md, int idx, string targetName)
+        {
+            if (string.IsNullOrEmpty(targetName) || md == null || idx < 0 || idx >= md.Length || md[idx] == null) return false;
+            string currentName = GetMonsterSlotName(md, idx);
+            if (currentName == targetName) return false;
+
+            int ignoredIdx;
+            GameObject resolved = ResolveMonsterPrefab(pd, targetName, out ignoredIdx);
+            if (resolved == null) return false;
+            Player plr = resolved.GetComponent<Player>();
+            if (plr == null) return false;
+
+            md[idx].Evolve(plr);
+            CrawlOnlinePlugin.Log.LogInfo("[WorldSync] Synced P" + (pd.Id + 1) + " monster slot " + idx + ": " + currentName + " -> " + targetName);
+            return true;
+        }
+
+        private static bool IsEvolveReadyState(string state)
+        {
+            return state == "MenuToReady" || state == "ReadyIn" || state == "ReadyInWait" || state == "Ready" || state == "Finished";
+        }
+
+        private static bool IsEvolveShoppingState(string state)
+        {
+            return state == "Menu" || state == "MenuToEvolve" || state == "EvolveIn" || state == "Evolve" || state == "EvolveAction" || state == "EvolveOut" || state == "EvolveOutFast";
         }
 
         private static void ComputeMapFingerprint(out int roomCount, out int layoutHash)

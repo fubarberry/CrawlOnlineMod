@@ -5,9 +5,9 @@ namespace CrawlOnline.Net
 {
     public static class NetConstants
     {
-        public const string MOD_VERSION = "0.2.0";
+        public const string MOD_VERSION = "0.2.1";
         public const uint PROTOCOL_MAGIC = 0x4352574Cu; // "CRWL"
-        public const ushort PROTOCOL_VERSION = 5;
+        public const ushort PROTOCOL_VERSION = 6;
         public const int MAX_PLAYERS = 4;
         public const int CHANNEL_RELIABLE = 0;
         public const int CHANNEL_UNRELIABLE = 1;
@@ -42,6 +42,7 @@ namespace CrawlOnline.Net
         S2C_RoomStateSync = 34,
         S2C_PauseState = 35,
         S2C_SpawnMonster = 36,
+        S2C_EvolveSync = 37,
         // Diagnostics
         Ping = 40,
         Pong = 41
@@ -385,6 +386,46 @@ namespace CrawlOnline.Net
         public string EnvName;
         public string NextEnvName;
         public MapRoomEntry[] Rooms;
+    }
+
+    public struct EvolvePlayerSync
+    {
+        public byte SlotIndex;
+        public bool Active;
+        public string StateName;
+        public short MainMenuItem;
+        public short EvolveMenuItem;
+        public string Monster0;
+        public string Monster1;
+        public string Monster2;
+
+        public void Write(NetWriter w)
+        {
+            w.WriteByte(SlotIndex);
+            w.WriteBool(Active);
+            if (!Active) return;
+            w.WriteString(StateName ?? string.Empty);
+            w.WriteShort(MainMenuItem);
+            w.WriteShort(EvolveMenuItem);
+            w.WriteString(Monster0 ?? string.Empty);
+            w.WriteString(Monster1 ?? string.Empty);
+            w.WriteString(Monster2 ?? string.Empty);
+        }
+
+        public static EvolvePlayerSync Read(NetReader r)
+        {
+            EvolvePlayerSync e = new EvolvePlayerSync();
+            e.SlotIndex = r.ReadByte();
+            e.Active = r.ReadBool();
+            if (!e.Active) return e;
+            e.StateName = r.ReadString();
+            e.MainMenuItem = r.ReadShort();
+            e.EvolveMenuItem = r.ReadShort();
+            e.Monster0 = r.ReadString();
+            e.Monster1 = r.ReadString();
+            e.Monster2 = r.ReadString();
+            return e;
+        }
     }
 
     public static class NetProtocol
@@ -831,6 +872,31 @@ namespace CrawlOnline.Net
             posX = r.ReadFloat();
             posY = r.ReadFloat();
             flipMonster = r.ReadBool();
+        }
+
+        public static byte[] WriteEvolveSync(EvolvePlayerSync[] players)
+        {
+            NetWriter w;
+            BuildHeader(PacketType.S2C_EvolveSync, out w, 256);
+            byte count = players != null ? (byte)Math.Min(players.Length, NetConstants.MAX_PLAYERS) : (byte)0;
+            w.WriteByte(count);
+            for (int i = 0; i < count; i++)
+            {
+                players[i].Write(w);
+            }
+            return w.ToArray();
+        }
+
+        public static EvolvePlayerSync[] ReadEvolveSync(NetReader r)
+        {
+            byte count = r.ReadByte();
+            if (count > NetConstants.MAX_PLAYERS) count = NetConstants.MAX_PLAYERS;
+            EvolvePlayerSync[] arr = new EvolvePlayerSync[count];
+            for (int i = 0; i < count; i++)
+            {
+                arr[i] = EvolvePlayerSync.Read(r);
+            }
+            return arr;
         }
 
         public static byte[] WritePing(uint seq, float senderTime)
