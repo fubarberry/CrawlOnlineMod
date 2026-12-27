@@ -34,6 +34,7 @@ namespace CrawlOnline.UI
         private GUIStyle _boxStyle;
         private GUIStyle _badgeStyle;
         private GUIStyle _statusStyle;
+        private GUIStyle _warnStyle;
         private Texture2D _darkTex;
         private Texture2D _cursorTex;
 
@@ -96,6 +97,10 @@ namespace CrawlOnline.UI
             _statusStyle.wordWrap = true;
             _statusStyle.fontSize = 11;
             _statusStyle.normal.textColor = new Color(0.85f, 0.85f, 0.92f);
+
+            _warnStyle = new GUIStyle(_statusStyle);
+            _warnStyle.fontStyle = FontStyle.Bold;
+            _warnStyle.normal.textColor = new Color(1f, 0.65f, 0.35f);
         }
 
         private void OnGUI()
@@ -121,7 +126,7 @@ namespace CrawlOnline.UI
                 _windowRect.x = Mathf.Clamp(_windowRect.x, 0, Mathf.Max(0, Screen.width - _windowRect.width));
                 _windowRect.y = Mathf.Clamp(_windowRect.y, 0, Mathf.Max(0, Screen.height - _windowRect.height));
 
-                _windowRect = GUI.Window(293780, _windowRect, DrawWindowContents, "Crawl Online Multiplayer  [" + CrawlOnlinePlugin.ToggleUiKey.Value + " to hide]");
+                _windowRect = GUI.Window(293780, _windowRect, DrawWindowContents, "Crawl Online v" + NetConstants.MOD_VERSION + "  [" + CrawlOnlinePlugin.ToggleUiKey.Value + " to hide]");
 
                 Vector2 mousePos = Event.current.mousePosition;
                 _pointerOverUi = _windowRect.Contains(mousePos);
@@ -145,12 +150,12 @@ namespace CrawlOnline.UI
         private void DrawInGameHud()
         {
             SessionManager s = _manager.Session;
-            Rect hud = new Rect(Screen.width - 236, 10, 226, 62);
+            Rect hud = new Rect(Screen.width - 266, 10, 256, 62);
             GUI.Box(hud, GUIContent.none, _boxStyle);
             GUILayout.BeginArea(new Rect(hud.x + 8, hud.y + 6, hud.width - 16, hud.height - 12));
             string role = s.IsHost ? "HOST" : "CLIENT";
             int ping = s.GetAveragePingMs();
-            GUILayout.Label("ONLINE " + role + "  |  " + s.GetOccupiedCount() + "P  |  " + ping + "ms", _badgeStyle);
+            GUILayout.Label("ONLINE " + role + " v" + NetConstants.MOD_VERSION + "  |  " + s.GetOccupiedCount() + "P  |  " + ping + "ms", _badgeStyle);
             GUILayout.BeginHorizontal();
             GUILayout.Label("Map: " + _manager.WorldSync.MapCheckStatus, _statusStyle);
             if (GUILayout.Button(_windowVisible ? "Hide" : "Menu", GUILayout.Width(52), GUILayout.Height(18)))
@@ -177,15 +182,17 @@ namespace CrawlOnline.UI
             }
             else
             {
-                GUIStyle warn = new GUIStyle(_badgeStyle);
-                warn.normal.textColor = new Color(1f, 0.65f, 0.35f);
-                GUILayout.Label("Steam Offline (Launch via Steam or use Local UDP)", warn);
+                GUILayout.Label("Steam Offline (Use Steam or Local UDP)", _warnStyle);
             }
+            GUILayout.FlexibleSpace();
+            GUILayout.Label(CrawlOnlinePlugin.BuildTag ?? ("v" + NetConstants.MOD_VERSION), _headerStyle);
             GUILayout.EndHorizontal();
 
             if (!string.IsNullOrEmpty(s.StatusMessage))
             {
-                GUILayout.Label(s.StatusMessage, _statusStyle);
+                string low = s.StatusMessage.ToLowerInvariant();
+                bool isWarn = low.Contains("mismatch") || low.Contains("outdated") || low.Contains("rejected") || low.Contains("failed");
+                GUILayout.Label(s.StatusMessage, isWarn ? _warnStyle : _statusStyle);
             }
             if (!string.IsNullOrEmpty(_inviteFeedback) && Time.realtimeSinceStartup < _inviteFeedbackUntil)
             {
@@ -204,8 +211,15 @@ namespace CrawlOnline.UI
             }
 
             GUILayout.FlexibleSpace();
+            bool pred = CrawlOnlinePlugin.ClientLocalPrediction.Value;
+            bool nextPred = GUILayout.Toggle(pred, "Low-latency input prediction (non-host)");
+            if (nextPred != pred)
+            {
+                CrawlOnlinePlugin.ClientLocalPrediction.Value = nextPred;
+                _manager.Session.LocalPredictionEnabled = nextPred;
+            }
             GUILayout.BeginHorizontal();
-            GUILayout.Label("v" + NetConstants.MOD_VERSION + "  |  Press " + CrawlOnlinePlugin.ToggleUiKey.Value + " to toggle", _statusStyle);
+            GUILayout.Label((CrawlOnlinePlugin.BuildTag ?? ("v" + NetConstants.MOD_VERSION)) + "  |  Press " + CrawlOnlinePlugin.ToggleUiKey.Value + " to toggle", _statusStyle);
             if (GUILayout.Button("Close", GUILayout.Width(60)))
             {
                 _windowVisible = false;

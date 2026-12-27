@@ -5,14 +5,15 @@ namespace CrawlOnline.Net
 {
     public static class NetConstants
     {
-        public const string MOD_VERSION = "0.1.0";
+        public const string MOD_VERSION = "0.2.0";
         public const uint PROTOCOL_MAGIC = 0x4352574Cu; // "CRWL"
-        public const ushort PROTOCOL_VERSION = 4;
+        public const ushort PROTOCOL_VERSION = 5;
         public const int MAX_PLAYERS = 4;
         public const int CHANNEL_RELIABLE = 0;
         public const int CHANNEL_UNRELIABLE = 1;
         public const int DEFAULT_LOCAL_PORT = 27055;
-        public const int MAX_INPUT_REDUNDANCY = 3;
+        public const int MAX_INPUT_REDUNDANCY = 5;
+        public const int MAX_HOST_INPUT_REDUNDANCY = 4;
         public const int MAX_SNAPSHOT_ENEMIES = 16;
     }
 
@@ -110,6 +111,12 @@ namespace CrawlOnline.Net
             f.MoveY = r.ReadShort();
             return f;
         }
+    }
+
+    public struct BundledTickFrames
+    {
+        public uint ServerTick;
+        public InputFrame[] SlotFrames;
     }
 
     public struct RosterSlotData
@@ -611,29 +618,51 @@ namespace CrawlOnline.Net
             }
         }
 
-        public static byte[] WriteAllInputs(uint serverTick, InputFrame[] slotFrames)
+        public static byte[] WriteAllInputs(BundledTickFrames[] bundles, int count, byte slotMask)
         {
             NetWriter w;
-            BuildHeader(PacketType.S2C_AllInputs, out w, 64);
-            w.WriteUInt(serverTick);
-            byte count = (byte)Math.Min(slotFrames.Length, NetConstants.MAX_PLAYERS);
-            w.WriteByte(count);
-            for (int i = 0; i < count; i++)
+            BuildHeader(PacketType.S2C_AllInputs, out w, 128);
+            if (count > NetConstants.MAX_HOST_INPUT_REDUNDANCY) count = NetConstants.MAX_HOST_INPUT_REDUNDANCY;
+            if (count < 0) count = 0;
+            w.WriteByte((byte)count);
+            w.WriteByte(slotMask);
+            for (int b = 0; b < count; b++)
             {
-                slotFrames[i].Write(w);
+                w.WriteUInt(bundles[b].ServerTick);
+                InputFrame[] slotFrames = bundles[b].SlotFrames;
+                for (int s = 0; s < NetConstants.MAX_PLAYERS; s++)
+                {
+                    if ((slotMask & (1 << s)) == 0) continue;
+                    InputFrame f = (slotFrames != null && s < slotFrames.Length) ? slotFrames[s] : new InputFrame();
+                    w.WriteByte(f.Buttons);
+                    w.WriteShort(f.MoveX);
+                    w.WriteShort(f.MoveY);
+                }
             }
             return w.ToArray();
         }
 
-        public static void ReadAllInputs(NetReader r, out uint serverTick, out InputFrame[] slotFrames)
+        public static void ReadAllInputs(NetReader r, out byte slotMask, out BundledTickFrames[] bundles)
         {
-            serverTick = r.ReadUInt();
             byte count = r.ReadByte();
-            if (count > NetConstants.MAX_PLAYERS) count = NetConstants.MAX_PLAYERS;
-            slotFrames = new InputFrame[count];
-            for (int i = 0; i < count; i++)
+            if (count > NetConstants.MAX_HOST_INPUT_REDUNDANCY) count = NetConstants.MAX_HOST_INPUT_REDUNDANCY;
+            slotMask = r.ReadByte();
+            bundles = new BundledTickFrames[count];
+            for (int b = 0; b < count; b++)
             {
-                slotFrames[i] = InputFrame.Read(r);
+                uint tick = r.ReadUInt();
+                InputFrame[] slots = new InputFrame[NetConstants.MAX_PLAYERS];
+                for (int s = 0; s < NetConstants.MAX_PLAYERS; s++)
+                {
+                    if ((slotMask & (1 << s)) == 0) continue;
+                    InputFrame f;
+                    f.Tick = tick;
+                    f.Buttons = r.ReadByte();
+                    f.MoveX = r.ReadShort();
+                    f.MoveY = r.ReadShort();
+                    slots[s] = f;
+                }
+                bundles[b] = new BundledTickFrames { ServerTick = tick, SlotFrames = slots };
             }
         }
 

@@ -22,12 +22,19 @@ namespace CrawlOnline.Sync
     /// </summary>
     public sealed class SessionManager
     {
+        private const float INPUT_SEND_INTERVAL = 1f / 60f;
+        private const float RTT_EMA_ALPHA = 0.25f;
+
         private INetworkTransport _transport;
         private readonly InputBuffer _inputBuffer = new InputBuffer();
         private readonly RosterSlotData[] _slots = new RosterSlotData[NetConstants.MAX_PLAYERS];
         private readonly ResolvedInput[] _currentResolvedInputs = new ResolvedInput[NetConstants.MAX_PLAYERS];
         private readonly InputFrame[] _outboundFrames = new InputFrame[NetConstants.MAX_INPUT_REDUNDANCY];
-        private readonly InputFrame[] _hostBundledFrames = new InputFrame[NetConstants.MAX_PLAYERS];
+        private readonly byte[] _hostPendingWireDown = new byte[NetConstants.MAX_PLAYERS];
+        private readonly BundledTickFrames[] _hostBundleHistory = new BundledTickFrames[NetConstants.MAX_HOST_INPUT_REDUNDANCY];
+        private int _hostBundleCount;
+        private readonly float[] _smoothedRttMs = new float[NetConstants.MAX_PLAYERS];
+        private readonly bool[] _hasRttSample = new bool[NetConstants.MAX_PLAYERS];
         private readonly HashSet<ulong> _sceneReadyPeers = new HashSet<ulong>();
 
         private SessionState _state = SessionState.Offline;
@@ -37,6 +44,10 @@ namespace CrawlOnline.Sync
         private uint _localTick;
         private uint _serverTick;
         private uint _lastServerInputTick;
+        private byte _localPredLastButtons;
+        private byte _pendingSendButtonsDown;
+        private float _inputSendAccum;
+        private bool _localPredictionEnabled = true;
         private bool _isHostInitiatedSceneLoad;
         private bool _isApplyingHostPause;
         private float _sceneBarrierStartTime;
@@ -65,6 +76,11 @@ namespace CrawlOnline.Sync
         public bool IsInGameOrLoading { get { return _state == SessionState.InGame || _state == SessionState.LoadingScene; } }
         public bool IsHostInitiatedSceneLoad { get { return _isHostInitiatedSceneLoad; } }
         public bool IsApplyingHostPause { get { return _isApplyingHostPause; } }
+        public bool LocalPredictionEnabled
+        {
+            get { return _localPredictionEnabled; }
+            set { _localPredictionEnabled = value; }
+        }
 
         public event Action<PacketType, ulong, NetReader> OnWorldPacket;
         public event Action OnSessionChanged;
@@ -93,12 +109,31 @@ namespace CrawlOnline.Sync
             if (slot < 0 || slot >= NetConstants.MAX_PLAYERS) return new ResolvedInput();
             if (IsClient)
             {
+                if (slot == _localSlot && _localPredictionEnabled)
+                {
+                    // Drain host echoes so stale edges don't build up if prediction is toggled off later
+                    _inputBuffer.ConsumeLatest(slot);
+                    ResolvedInput pred = _currentResolvedInputs[slot];
+                    _currentResolvedInputs[slot].ButtonsDown = 0;
+                    _currentResolvedInputs[slot].ButtonsUp = 0;
+                    return pred;
+                }
                 return _inputBuffer.ConsumeLatest(slot);
             }
             ResolvedInput ri = _currentResolvedInputs[slot];
             _currentResolvedInputs[slot].ButtonsDown = 0;
             _currentResolvedInputs[slot].ButtonsUp = 0;
             return ri;
+        }
+
+        public float GetHostRttSeconds()
+        {
+            if (IsHost || !IsClient || _transport == null) return 0f;
+            int hostSlot = FindSlotByPeer(_transport.HostPeerId);
+            if (hostSlot < 0 && _slots[0].Occupied && _slots[0].IsHost) hostSlot = 0;
+            if (hostSlot < 0) return 0f;
+            float ms = _hasRttSample[hostSlot] ? _smoothedRttMs[hostSlot] : _slots[hostSlot].PingMs;
+            return Mathf.Max(0f, ms * 0.001f);
         }
 
         public void SetTransport(INetworkTransport transport)
@@ -216,6 +251,7 @@ namespace CrawlOnline.Sync
             _serverTick = 0;
             _lastServerInputTick = 0;
             _inputBuffer.Reset();
+            ResetInputPacing();
 
             _transport.SetLobbyJoinable(false);
             ApplyRosterToCrawl();
@@ -308,37 +344,95 @@ namespace CrawlOnline.Sync
                 return;
             }
 
-            _localTick++;
-            InputFrame frame = InputFrame.FromAxes(_localTick, buttons, axisX, axisY);
-            _inputBuffer.PushLocalFrame(frame);
+            byte prevLocal = _localPredLastButtons;
+            _localPredLastButtons = buttons;
+            byte localDown = (byte)(buttons & ~prevLocal);
+            byte localUp = (byte)(~buttons & prevLocal);
+            _pendingSendButtonsDown |= localDown;
+
+            _inputSendAccum += Mathf.Min(Time.unscaledDeltaTime, 0.1f);
+            bool shouldSendNet = _inputSendAccum >= INPUT_SEND_INTERVAL;
+            if (shouldSendNet)
+            {
+                _inputSendAccum = Mathf.Min(_inputSendAccum - INPUT_SEND_INTERVAL, INPUT_SEND_INTERVAL);
+            }
 
             if (IsHost)
             {
+                _localTick++;
+                InputFrame frame = InputFrame.FromAxes(_localTick, buttons, axisX, axisY);
+                _inputBuffer.PushLocalFrame(frame);
                 _inputBuffer.IngestFrame(_localSlot, frame);
-                _serverTick++;
+
                 for (int s = 0; s < NetConstants.MAX_PLAYERS; s++)
                 {
                     if (_slots[s].Occupied && !_slots[s].IsBot)
                     {
                         ResolvedInput ri = _inputBuffer.ConsumeLatest(s);
                         _currentResolvedInputs[s] = ri;
-                        byte wireButtons = (byte)(ri.Buttons | ri.ButtonsDown);
-                        _hostBundledFrames[s] = InputFrame.FromAxes(_serverTick, wireButtons, ri.MoveX, ri.MoveY);
+                        _hostPendingWireDown[s] |= ri.ButtonsDown;
                     }
                     else
                     {
-                        _hostBundledFrames[s] = new InputFrame();
                         _currentResolvedInputs[s] = new ResolvedInput();
+                        _hostPendingWireDown[s] = 0;
                     }
                 }
-                byte[] pkt = NetProtocol.WriteAllInputs(_serverTick, _hostBundledFrames);
-                _transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_UNRELIABLE, false);
+
+                if (shouldSendNet)
+                {
+                    _serverTick++;
+                    byte slotMask = 0;
+                    InputFrame[] tickFrames = new InputFrame[NetConstants.MAX_PLAYERS];
+                    for (int s = 0; s < NetConstants.MAX_PLAYERS; s++)
+                    {
+                        if (_slots[s].Occupied && !_slots[s].IsBot)
+                        {
+                            slotMask |= (byte)(1 << s);
+                            ResolvedInput ri = _currentResolvedInputs[s];
+                            byte wireButtons = (byte)(ri.Buttons | _hostPendingWireDown[s]);
+                            _hostPendingWireDown[s] = 0;
+                            tickFrames[s] = InputFrame.FromAxes(_serverTick, wireButtons, ri.MoveX, ri.MoveY);
+                        }
+                    }
+
+                    for (int i = NetConstants.MAX_HOST_INPUT_REDUNDANCY - 1; i > 0; i--)
+                    {
+                        _hostBundleHistory[i] = _hostBundleHistory[i - 1];
+                    }
+                    _hostBundleHistory[0] = new BundledTickFrames { ServerTick = _serverTick, SlotFrames = tickFrames };
+                    if (_hostBundleCount < NetConstants.MAX_HOST_INPUT_REDUNDANCY) _hostBundleCount++;
+
+                    byte[] pkt = NetProtocol.WriteAllInputs(_hostBundleHistory, _hostBundleCount, slotMask);
+                    _transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_UNRELIABLE, false);
+                    _pendingSendButtonsDown = 0;
+                }
             }
             else
             {
-                int n = _inputBuffer.CopyRedundantLocalFrames(_outboundFrames);
-                byte[] pkt = NetProtocol.WriteClientInput((byte)_localSlot, _outboundFrames, n);
-                _transport.SendToPeer(_transport.HostPeerId, pkt, pkt.Length, NetConstants.CHANNEL_UNRELIABLE, false);
+                // Immediate local input prediction for non-host players
+                _currentResolvedInputs[_localSlot] = new ResolvedInput
+                {
+                    Buttons = buttons,
+                    ButtonsDown = localDown,
+                    ButtonsUp = localUp,
+                    MoveX = axisX,
+                    MoveY = axisY,
+                    Tick = _localTick,
+                    WasRepeated = false
+                };
+
+                if (shouldSendNet)
+                {
+                    _localTick++;
+                    byte wireButtons = (byte)(buttons | _pendingSendButtonsDown);
+                    _pendingSendButtonsDown = 0;
+                    InputFrame frame = InputFrame.FromAxes(_localTick, wireButtons, axisX, axisY);
+                    _inputBuffer.PushLocalFrame(frame);
+                    int n = _inputBuffer.CopyRedundantLocalFrames(_outboundFrames);
+                    byte[] pkt = NetProtocol.WriteClientInput((byte)_localSlot, _outboundFrames, n);
+                    _transport.SendToPeer(_transport.HostPeerId, pkt, pkt.Length, NetConstants.CHANNEL_UNRELIABLE, false);
+                }
             }
         }
 
@@ -368,7 +462,8 @@ namespace CrawlOnline.Sync
                 }
             }
 
-            if (_transport != null && _transport.IsInLobby && Time.realtimeSinceStartup - _lastPingTime >= 1.0f)
+            float pingInterval = (_state == SessionState.InGame) ? 0.5f : 1.0f;
+            if (_transport != null && _transport.IsInLobby && Time.realtimeSinceStartup - _lastPingTime >= pingInterval)
             {
                 _lastPingTime = Time.realtimeSinceStartup;
                 _pingSeq++;
@@ -523,6 +618,7 @@ namespace CrawlOnline.Sync
             _state = SessionState.LoadingScene;
             _sceneReadyPeers.Clear();
             _sceneBarrierStartTime = Time.realtimeSinceStartup;
+            ResetInputPacing();
 
             UnityEngine.Random.InitState(rngSeed);
             if (OnSceneLoadStarting != null) OnSceneLoadStarting();
@@ -594,9 +690,10 @@ namespace CrawlOnline.Sync
                         {
                             string ver; ushort pVer; string name;
                             NetProtocol.ReadHello(r, out ver, out pVer, out name);
-                            if (pVer != NetConstants.PROTOCOL_VERSION)
+                            if (pVer != NetConstants.PROTOCOL_VERSION || ver != NetConstants.MOD_VERSION)
                             {
-                                byte[] rej = NetProtocol.WriteWelcome(false, "Protocol mismatch", 255, 0);
+                                string rejMsg = "Outdated mod! Host: v" + NetConstants.MOD_VERSION + " (p" + NetConstants.PROTOCOL_VERSION + "), You: v" + ver + " (p" + pVer + "). Re-run installer!";
+                                byte[] rej = NetProtocol.WriteWelcome(false, rejMsg, 255, 0);
                                 _transport.SendToPeer(senderPeerId, rej, rej.Length, NetConstants.CHANNEL_RELIABLE, true);
                                 return;
                             }
@@ -680,6 +777,7 @@ namespace CrawlOnline.Sync
                             _lastServerInputTick = 0;
                             _serverTick = 0;
                             _inputBuffer.Reset();
+                            ResetInputPacing();
                             ClearSlots();
                             for (int i = 0; i < remoteSlots.Length && i < NetConstants.MAX_PLAYERS; i++)
                             {
@@ -729,18 +827,27 @@ namespace CrawlOnline.Sync
                     case PacketType.S2C_AllInputs:
                         if (IsClient)
                         {
-                            uint tick; InputFrame[] frames;
-                            NetProtocol.ReadAllInputs(r, out tick, out frames);
-                            if (tick > _lastServerInputTick)
+                            byte slotMask; BundledTickFrames[] bundles;
+                            NetProtocol.ReadAllInputs(r, out slotMask, out bundles);
+                            for (int b = bundles.Length - 1; b >= 0; b--)
                             {
-                                _lastServerInputTick = tick;
-                                _serverTick = tick;
-                                for (int s = 0; s < frames.Length && s < NetConstants.MAX_PLAYERS; s++)
+                                uint tick = bundles[b].ServerTick;
+                                InputFrame[] frames = bundles[b].SlotFrames;
+                                if (frames != null)
                                 {
-                                    if (_slots[s].Occupied && !_slots[s].IsBot)
+                                    for (int s = 0; s < frames.Length && s < NetConstants.MAX_PLAYERS; s++)
                                     {
-                                        _inputBuffer.IngestFrame(s, frames[s]);
+                                        if ((slotMask & (1 << s)) == 0) continue;
+                                        if (_slots[s].Occupied && !_slots[s].IsBot)
+                                        {
+                                            _inputBuffer.IngestFrame(s, frames[s]);
+                                        }
                                     }
+                                }
+                                if (tick > _lastServerInputTick)
+                                {
+                                    _lastServerInputTick = tick;
+                                    _serverTick = tick;
                                 }
                             }
                         }
@@ -772,7 +879,16 @@ namespace CrawlOnline.Sync
                             int slot = FindSlotByPeer(senderPeerId);
                             if (slot >= 0)
                             {
-                                _slots[slot].PingMs = (short)rtt;
+                                if (!_hasRttSample[slot])
+                                {
+                                    _hasRttSample[slot] = true;
+                                    _smoothedRttMs[slot] = rtt;
+                                }
+                                else
+                                {
+                                    _smoothedRttMs[slot] = _smoothedRttMs[slot] + RTT_EMA_ALPHA * (rtt - _smoothedRttMs[slot]);
+                                }
+                                _slots[slot].PingMs = (short)Mathf.RoundToInt(_smoothedRttMs[slot]);
                             }
                         }
                         break;
@@ -962,6 +1078,22 @@ namespace CrawlOnline.Sync
             _transport.Broadcast(pkt, pkt.Length, NetConstants.CHANNEL_RELIABLE, true);
         }
 
+        private void ResetInputPacing()
+        {
+            _localPredLastButtons = 0;
+            _pendingSendButtonsDown = 0;
+            _inputSendAccum = 0f;
+            _hostBundleCount = 0;
+            for (int i = 0; i < NetConstants.MAX_PLAYERS; i++)
+            {
+                _hostPendingWireDown[i] = 0;
+            }
+            for (int i = 0; i < NetConstants.MAX_HOST_INPUT_REDUNDANCY; i++)
+            {
+                _hostBundleHistory[i] = new BundledTickFrames();
+            }
+        }
+
         private void ClearSlots()
         {
             for (int i = 0; i < NetConstants.MAX_PLAYERS; i++)
@@ -1008,6 +1140,12 @@ namespace CrawlOnline.Sync
             _serverTick = 0;
             _sceneReadyPeers.Clear();
             _inputBuffer.Reset();
+            ResetInputPacing();
+            for (int i = 0; i < NetConstants.MAX_PLAYERS; i++)
+            {
+                _smoothedRttMs[i] = 0f;
+                _hasRttSample[i] = false;
+            }
             ClearSlots();
             if (OnSceneLoadStarting != null) OnSceneLoadStarting();
             if (wasInGame)

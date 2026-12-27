@@ -24,14 +24,29 @@ namespace CrawlOnline.Sync
     /// </summary>
     public sealed class WorldSyncManager
     {
-        private const float DEADBAND_DIST = 1.5f;
-        private const float SNAP_DIST = 48.0f;
-        private const float LERP_FACTOR = 0.25f;
+        private const float REMOTE_DEADBAND_DIST = 1.5f;
+        private const float REMOTE_SNAP_DIST = 72.0f;
+        private const float REMOTE_BLEND_RATE = 12.0f;
+        private const float LOCAL_DEADBAND_MIN = 4.0f;
+        private const float LOCAL_DEADBAND_MAX = 10.0f;
+        private const float LOCAL_SNAP_DIST = 96.0f;
+        private const float LOCAL_BLEND_RATE = 6.5f;
+        private const float MAX_REMOTE_EXTRAP_SEC = 0.08f;
+        private const float MAX_LOCAL_EXTRAP_SEC = 0.12f;
+
+        private struct ReconError
+        {
+            public float ErrX;
+            public float ErrY;
+            public float Rate;
+        }
 
         private readonly SessionManager _session;
         private readonly Dictionary<GameObject, int> _enemyToKey = new Dictionary<GameObject, int>();
         private readonly Dictionary<int, GameObject> _keyToEnemy = new Dictionary<int, GameObject>();
         private readonly Dictionary<Room, string> _roomPrefabNames = new Dictionary<Room, string>();
+        private readonly Dictionary<GameObject, ReconError> _reconErrors = new Dictionary<GameObject, ReconError>();
+        private readonly List<GameObject> _reconKeys = new List<GameObject>();
         private readonly PlayerSnapshot[] _playerSnaps = new PlayerSnapshot[NetConstants.MAX_PLAYERS];
         private readonly List<EnemySnapshot> _enemySnaps = new List<EnemySnapshot>(NetConstants.MAX_SNAPSHOT_ENEMIES);
         private readonly PlayerStatsSnapshot[] _statsSnaps = new PlayerStatsSnapshot[NetConstants.MAX_PLAYERS];
@@ -103,6 +118,8 @@ namespace CrawlOnline.Sync
             _enemyToKey.Clear();
             _keyToEnemy.Clear();
             _roomPrefabNames.Clear();
+            _reconErrors.Clear();
+            _reconKeys.Clear();
             _nextEnemyKey = 1;
             _sentMapCheck = false;
             _clientManualMapReady = false;
@@ -184,6 +201,10 @@ namespace CrawlOnline.Sync
                 if (_clientManualMapReady && _pendingBlueprint != null)
                 {
                     TryApplyPendingBlueprint();
+                }
+                if (_session.State == SessionState.InGame)
+                {
+                    ApplySmoothReconciliation(Time.deltaTime);
                 }
                 return;
             }
@@ -512,6 +533,8 @@ namespace CrawlOnline.Sync
         {
             if (!Singleton<SystemPlayers>.HasInstance()) return;
 
+            float rttSec = _session.GetHostRttSeconds();
+
             for (int i = 0; i < players.Length; i++)
             {
                 PlayerSnapshot ps = players[i];
@@ -520,7 +543,19 @@ namespace CrawlOnline.Sync
                 if (pd == null || pd.GameObject == null) continue;
                 if (pd.IsAlive != ps.IsAlive || pd.IsHero != ps.IsHero) continue;
 
-                ReconcilePosition(pd.GameObject, ps.PosX, ps.PosY);
+                bool isLocalPred = (ps.SlotIndex == _session.LocalSlot && _session.LocalPredictionEnabled);
+                float lead = isLocalPred
+                    ? Mathf.Clamp(rttSec, 0f, MAX_LOCAL_EXTRAP_SEC)
+                    : Mathf.Clamp(rttSec * 0.5f, 0f, MAX_REMOTE_EXTRAP_SEC);
+                float targetX = ps.PosX + ps.VelX * lead;
+                float targetY = ps.PosY + ps.VelY * lead;
+                float deadband = isLocalPred
+                    ? Mathf.Lerp(LOCAL_DEADBAND_MIN, LOCAL_DEADBAND_MAX, Mathf.Clamp01(rttSec / 0.18f))
+                    : REMOTE_DEADBAND_DIST;
+                float snapDist = isLocalPred ? LOCAL_SNAP_DIST : REMOTE_SNAP_DIST;
+                float rate = isLocalPred ? LOCAL_BLEND_RATE : REMOTE_BLEND_RATE;
+
+                QueuePositionReconciliation(pd.GameObject, targetX, targetY, deadband, snapDist, rate);
                 if (ps.SlotIndex != _session.LocalSlot)
                 {
                     PlayerMovement pm = pd.GameObject.GetComponent<PlayerMovement>();
@@ -556,7 +591,7 @@ namespace CrawlOnline.Sync
                 EnemySnapshot es = enemies[i];
                 GameObject target = FindEnemyObject(es.EntityKey, es.PrefabName, es.PosX, es.PosY);
                 if (target == null) continue;
-                ReconcilePosition(target, es.PosX, es.PosY);
+                QueuePositionReconciliation(target, es.PosX, es.PosY, REMOTE_DEADBAND_DIST, REMOTE_SNAP_DIST, REMOTE_BLEND_RATE);
                 if (es.MaxHp > 0f)
                 {
                     Health h = target.GetComponent<Health>();
@@ -824,29 +859,83 @@ namespace CrawlOnline.Sync
             }
         }
 
-        private static void ReconcilePosition(GameObject go, float targetX, float targetY)
+        private void QueuePositionReconciliation(GameObject go, float targetX, float targetY, float deadband, float snapDist, float rate)
         {
             Vector3 cur = go.transform.position;
             float dx = targetX - cur.x;
             float dy = targetY - cur.y;
             float distSq = dx * dx + dy * dy;
-            if (distSq < DEADBAND_DIST * DEADBAND_DIST) return;
-
-            Vector3 next;
-            if (distSq > SNAP_DIST * SNAP_DIST)
+            if (distSq < deadband * deadband)
             {
-                next = new Vector3(targetX, targetY, cur.z);
-            }
-            else
-            {
-                next = new Vector3(cur.x + dx * LERP_FACTOR, cur.y + dy * LERP_FACTOR, cur.z);
+                _reconErrors.Remove(go);
+                return;
             }
 
-            go.transform.position = next;
-            Rigidbody rb = go.GetComponent<Rigidbody>();
-            if (rb != null && !rb.isKinematic)
+            if (distSq > snapDist * snapDist)
             {
-                rb.MovePosition(next);
+                _reconErrors.Remove(go);
+                Vector3 next = new Vector3(targetX, targetY, cur.z);
+                go.transform.position = next;
+                Rigidbody rb = go.GetComponent<Rigidbody>();
+                if (rb != null && !rb.isKinematic)
+                {
+                    rb.MovePosition(next);
+                }
+                return;
+            }
+
+            ReconError re;
+            re.ErrX = dx;
+            re.ErrY = dy;
+            re.Rate = rate;
+            _reconErrors[go] = re;
+        }
+
+        private void ApplySmoothReconciliation(float dt)
+        {
+            if (_reconErrors.Count == 0) return;
+            float clampedDt = Mathf.Min(Mathf.Max(dt, 0f), 0.05f);
+            if (clampedDt <= 0f) return;
+
+            _reconKeys.Clear();
+            foreach (KeyValuePair<GameObject, ReconError> kv in _reconErrors)
+            {
+                _reconKeys.Add(kv.Key);
+            }
+
+            for (int i = 0; i < _reconKeys.Count; i++)
+            {
+                GameObject go = _reconKeys[i];
+                if (go == null || !go.activeInHierarchy)
+                {
+                    _reconErrors.Remove(go);
+                    continue;
+                }
+
+                ReconError re = _reconErrors[go];
+                float t = 1f - Mathf.Exp(-re.Rate * clampedDt);
+                float stepX = re.ErrX * t;
+                float stepY = re.ErrY * t;
+
+                Vector3 cur = go.transform.position;
+                Vector3 next = new Vector3(cur.x + stepX, cur.y + stepY, cur.z);
+                go.transform.position = next;
+                Rigidbody rb = go.GetComponent<Rigidbody>();
+                if (rb != null && !rb.isKinematic)
+                {
+                    rb.MovePosition(next);
+                }
+
+                re.ErrX -= stepX;
+                re.ErrY -= stepY;
+                if (re.ErrX * re.ErrX + re.ErrY * re.ErrY < 0.04f)
+                {
+                    _reconErrors.Remove(go);
+                }
+                else
+                {
+                    _reconErrors[go] = re;
+                }
             }
         }
 
@@ -1013,7 +1102,7 @@ namespace CrawlOnline.Sync
 
             string targetName = StripCloneSuffix(prefabName);
             GameObject best = null;
-            float bestDistSq = SNAP_DIST * SNAP_DIST;
+            float bestDistSq = REMOTE_SNAP_DIST * REMOTE_SNAP_DIST;
             for (int i = 0; i < spawned.Count; i++)
             {
                 GameObject m = spawned[i];

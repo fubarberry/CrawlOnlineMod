@@ -420,7 +420,7 @@ namespace CrawlOnline.Net
             {
                 CrawlOnlinePlugin.Log.LogWarning("[Steam] Mod version mismatch: host=" + remoteVer + ", local=" + NetConstants.MOD_VERSION);
                 SteamMatchmaking.LeaveLobby(lid);
-                if (OnLobbyJoined != null) OnLobbyJoined(0, false, "Version mismatch (host " + remoteVer + ")");
+                if (OnLobbyJoined != null) OnLobbyJoined(0, false, "Version mismatch: host is v" + remoteVer + ", you have v" + NetConstants.MOD_VERSION + ". Re-run installer!");
                 return;
             }
 

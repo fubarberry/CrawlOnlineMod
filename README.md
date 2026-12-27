@@ -105,6 +105,7 @@ After first launch, BepInEx creates `BepInEx/config/com.crawl.online.cfg`:
 - `ToggleUiKey` (default `F9`)
 - `DefaultLocalPort` (default `27055`)
 - `SnapshotRateHz` (default `20`)
+- `ClientLocalPrediction` (default `true`) — predicts local player movement/actions immediately on non-host clients to hide high latency (toggleable in the F9 menu)
 - `AutoOpenLobbyOnMainMenu` (default `true`)
 - `EnableDebugOverlay` (default `false`)
 

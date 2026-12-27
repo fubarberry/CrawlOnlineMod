@@ -405,6 +405,96 @@ namespace CrawlOnline.Tests
             }
         }
 
+        [Fact]
+        public void NetProtocol_AllInputs_MultiTickRedundant_RoundTrip_And_LossRecovery()
+        {
+            byte slotMask = (1 << 0) | (1 << 2); // P1 and P3 active
+            BundledTickFrames[] tx = new BundledTickFrames[4];
+            tx[0] = new BundledTickFrames { ServerTick = 14, SlotFrames = MakeSlots(0, 0, InputBits.Alt, 0.5f, 0f) };
+            tx[1] = new BundledTickFrames { ServerTick = 13, SlotFrames = MakeSlots(InputBits.Action, 1f, 0, 0f, 0f) };
+            tx[2] = new BundledTickFrames { ServerTick = 12, SlotFrames = MakeSlots(0, 0f, InputBits.Right, 1f, 0f) };
+            tx[3] = new BundledTickFrames { ServerTick = 11, SlotFrames = MakeSlots(InputBits.Up, 0f, 0, 0f, -1f) };
+
+            byte[] pkt = NetProtocol.WriteAllInputs(tx, 4, slotMask);
+            PacketType t; NetReader r;
+            Assert.True(NetProtocol.TryReadHeader(pkt, 0, pkt.Length, out t, out r));
+            Assert.Equal(PacketType.S2C_AllInputs, t);
+
+            byte rxMask; BundledTickFrames[] rx;
+            NetProtocol.ReadAllInputs(r, out rxMask, out rx);
+            Assert.Equal(slotMask, rxMask);
+            Assert.Equal(4, rx.Length);
+            Assert.Equal(14u, rx[0].ServerTick);
+            Assert.Equal(11u, rx[3].ServerTick);
+
+            // Simulate client dropping ticks 11, 12, 13 and receiving only bundle at tick 14
+            InputBuffer recv = new InputBuffer();
+            for (int b = rx.Length - 1; b >= 0; b--)
+            {
+                for (int s = 0; s < NetConstants.MAX_PLAYERS; s++)
+                {
+                    if ((rxMask & (1 << s)) == 0) continue;
+                    recv.IngestFrame(s, rx[b].SlotFrames[s]);
+                }
+            }
+
+            ResolvedInput p1 = recv.ConsumeLatest(0);
+            Assert.Equal((byte)(InputBits.Up | InputBits.Action), p1.ButtonsDown);
+            Assert.Equal((byte)(InputBits.Up | InputBits.Action), p1.ButtonsUp);
+            Assert.Equal(0, p1.Buttons);
+
+            ResolvedInput p3 = recv.ConsumeLatest(2);
+            Assert.Equal((byte)(InputBits.Right | InputBits.Alt), p3.ButtonsDown);
+            Assert.Equal(InputBits.Right, p3.ButtonsUp);
+            Assert.Equal(InputBits.Alt, p3.Buttons);
+
+            // Re-ingesting the same redundant ticks must not re-fire any edges
+            for (int b = rx.Length - 1; b >= 0; b--)
+            {
+                for (int s = 0; s < NetConstants.MAX_PLAYERS; s++)
+                {
+                    if ((rxMask & (1 << s)) == 0) continue;
+                    recv.IngestFrame(s, rx[b].SlotFrames[s]);
+                }
+            }
+            ResolvedInput p1Repeat = recv.ConsumeLatest(0);
+            Assert.Equal(0, p1Repeat.ButtonsDown);
+            Assert.Equal(0, p1Repeat.ButtonsUp);
+        }
+
+        [Fact]
+        public void InputBuffer_FiveFrameRedundancy_RecoversBurstLoss()
+        {
+            Assert.Equal(5, NetConstants.MAX_INPUT_REDUNDANCY);
+            InputBuffer sender = new InputBuffer();
+            sender.PushLocalFrame(InputFrame.FromAxes(1, 0, 0f, 0f));
+            sender.PushLocalFrame(InputFrame.FromAxes(2, InputBits.Action, 1f, 0f));
+            sender.PushLocalFrame(InputFrame.FromAxes(3, 0, 1f, 0f));
+            sender.PushLocalFrame(InputFrame.FromAxes(4, InputBits.Alt, 0f, 1f));
+            sender.PushLocalFrame(InputFrame.FromAxes(5, 0, 0f, 0f));
+
+            InputFrame[] bundle = new InputFrame[NetConstants.MAX_INPUT_REDUNDANCY];
+            int count = sender.CopyRedundantLocalFrames(bundle);
+            Assert.Equal(5, count);
+            Assert.Equal(5u, bundle[0].Tick);
+            Assert.Equal(1u, bundle[4].Tick);
+
+            InputBuffer receiver = new InputBuffer();
+            receiver.IngestFrames(1, bundle);
+            ResolvedInput ri = receiver.ConsumeLatest(1);
+            Assert.Equal((byte)(InputBits.Action | InputBits.Alt), ri.ButtonsDown);
+            Assert.Equal((byte)(InputBits.Action | InputBits.Alt), ri.ButtonsUp);
+            Assert.Equal(0, ri.Buttons);
+        }
+
+        private static InputFrame[] MakeSlots(byte p0Btns, float p0x, byte p2Btns, float p2x, float p2y)
+        {
+            InputFrame[] s = new InputFrame[NetConstants.MAX_PLAYERS];
+            s[0] = InputFrame.FromAxes(0, p0Btns, p0x, 0f);
+            s[2] = InputFrame.FromAxes(0, p2Btns, p2x, p2y);
+            return s;
+        }
+
         private static void PumpUntil(Func<bool> condition, int timeoutMs, params UdpLocalTransport[] nodes)
         {
             Stopwatch sw = Stopwatch.StartNew();
